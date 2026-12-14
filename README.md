@@ -19,6 +19,7 @@ The hosted demo uses sample data and a demo user switcher. Its temporary storage
 
 - Ticket creation with category, priority, location, and device/asset fields
 - Unassigned, assigned-to-me, all-open, my-requests, board, and archive views
+- Drag-and-drop ticket board that updates ticket status when a card is moved between columns
 - Search and filters by status, priority, and category
 - Assign to me, assign to another agent, or return a ticket to the unassigned bucket
 - Status workflow: `New → Triaged → In Progress → Waiting → Resolved → Closed`

@@ -7,6 +7,16 @@ const state = {
   view: 'unassigned',
   tickets: [],
   selectedTicket: null,
+  suppressTicketClickUntil: 0,
+};
+
+const STATUS_TRANSITIONS = {
+  new: ['triaged', 'in_progress', 'waiting', 'resolved', 'closed'],
+  triaged: ['new', 'in_progress', 'waiting', 'resolved', 'closed'],
+  in_progress: ['triaged', 'waiting', 'resolved', 'closed'],
+  waiting: ['in_progress', 'resolved', 'closed'],
+  resolved: ['closed', 'in_progress'],
+  closed: ['in_progress'],
 };
 
 const viewCopy = {
@@ -14,7 +24,7 @@ const viewCopy = {
   mine: ['My work', 'Assigned to me', 'Open tickets currently owned by you.'],
   'all-open': ['IT queue', 'All open tickets', 'Every ticket that still needs attention.'],
   'my-requests': ['Requests', 'My requests', 'Tickets you created and their current status.'],
-  board: ['Workflow', 'Ticket board', 'The same queue, grouped by status.'],
+  board: ['Workflow', 'Ticket board', 'Drag a ticket between columns to update its status.'],
   all: ['Archive', 'All tickets', 'Open, resolved, and closed tickets.'],
 };
 
@@ -148,7 +158,7 @@ function fillSelect(select, values, firstLabel) {
 }
 
 async function refresh() {
-  const params = new URLSearchParams({ view: state.view === 'board' ? 'all-open' : state.view });
+  const params = new URLSearchParams({ view: state.view === 'board' ? 'all' : state.view });
   if (els.statusFilter.value) params.set('status', els.statusFilter.value);
   if (els.priorityFilter.value) params.set('priority', els.priorityFilter.value);
   if (els.categoryFilter.value) params.set('category', els.categoryFilter.value);
@@ -182,15 +192,23 @@ function renderTickets() {
     els.board.innerHTML = state.options.statuses.map((status) => {
       const tickets = state.tickets.filter((ticket) => ticket.status === status);
       return `
-        <section class="board-column">
+        <section class="board-column" data-status="${status}" aria-label="${label(status)} column">
           <h2><span>${label(status)}</span><span>${tickets.length}</span></h2>
-          ${tickets.map((ticket) => `
-            <button class="board-card" type="button" data-ticket-id="${ticket.id}">
-              <span class="ticket-key">${ticket.key}</span>
-              <strong>${escapeHtml(ticket.title)}</strong>
-              <span>${label(ticket.priority)} · ${escapeHtml(ticket.assigneeName || 'Unassigned')}</span>
-            </button>
-          `).join('')}
+          <div class="board-cards">
+            ${tickets.length ? tickets.map((ticket) => `
+              <button
+                class="board-card"
+                type="button"
+                data-ticket-id="${ticket.id}"
+                data-status="${ticket.status}"
+                aria-label="${ticket.key}: ${escapeHtml(ticket.title)}. Drag to another column to change status, or press Enter to open."
+              >
+                <span class="ticket-key">${ticket.key}</span>
+                <strong>${escapeHtml(ticket.title)}</strong>
+                <span>${label(ticket.priority)} · ${escapeHtml(ticket.assigneeName || 'Unassigned')}</span>
+              </button>
+            `).join('') : '<p class="board-empty">Drop tickets here</p>'}
+          </div>
         </section>`;
     }).join('');
   } else {
@@ -198,8 +216,182 @@ function renderTickets() {
   }
 
   document.querySelectorAll('[data-ticket-id]').forEach((card) => {
-    card.addEventListener('click', () => openTicket(Number(card.dataset.ticketId)).catch(showError));
+    card.addEventListener('click', () => {
+      if (Date.now() < state.suppressTicketClickUntil) return;
+      openTicket(Number(card.dataset.ticketId)).catch(showError);
+    });
   });
+}
+
+let boardDragCandidate = null;
+
+els.board.addEventListener('pointerdown', (event) => {
+  if (!isAgent() || event.button > 0) return;
+  const card = event.target.closest('.board-card');
+  if (!card) return;
+
+  const ticket = state.tickets.find((item) => item.id === Number(card.dataset.ticketId));
+  if (!ticket) return;
+
+  boardDragCandidate = {
+    ticket,
+    card,
+    pointerId: event.pointerId,
+    pointerType: event.pointerType,
+    startX: event.clientX,
+    startY: event.clientY,
+    offsetX: 0,
+    offsetY: 0,
+    active: false,
+    dropStatus: null,
+    ghost: null,
+    timer: null,
+  };
+
+  if (event.pointerType === 'touch') {
+    boardDragCandidate.timer = setTimeout(() => {
+      if (boardDragCandidate?.ticket.id === ticket.id) {
+        activateBoardDrag(boardDragCandidate.startX, boardDragCandidate.startY);
+      }
+    }, 280);
+  }
+});
+
+document.addEventListener('pointermove', (event) => {
+  const candidate = boardDragCandidate;
+  if (!candidate || event.pointerId !== candidate.pointerId) return;
+
+  const distance = Math.hypot(event.clientX - candidate.startX, event.clientY - candidate.startY);
+  if (!candidate.active) {
+    if (candidate.pointerType === 'touch') {
+      if (distance > 12) cancelBoardDragCandidate();
+      return;
+    }
+    if (distance < 8) return;
+    activateBoardDrag(event.clientX, event.clientY);
+  }
+
+  if (!candidate.active) return;
+  event.preventDefault();
+  positionBoardDragGhost(event.clientX, event.clientY);
+  updateBoardDropTarget(event.clientX, event.clientY);
+}, { passive: false });
+
+document.addEventListener('pointerup', (event) => {
+  const candidate = boardDragCandidate;
+  if (!candidate || event.pointerId !== candidate.pointerId) return;
+
+  const { ticket, dropStatus, active } = candidate;
+  cleanupBoardDrag();
+  boardDragCandidate = null;
+
+  if (!active) return;
+  state.suppressTicketClickUntil = Date.now() + 350;
+  if (dropStatus && dropStatus !== ticket.status) {
+    moveTicketToStatus(ticket, dropStatus).catch(showError);
+  }
+});
+
+document.addEventListener('pointercancel', (event) => {
+  if (!boardDragCandidate || event.pointerId !== boardDragCandidate.pointerId) return;
+  cleanupBoardDrag();
+  boardDragCandidate = null;
+});
+
+function activateBoardDrag(clientX, clientY) {
+  const candidate = boardDragCandidate;
+  if (!candidate || candidate.active) return;
+
+  clearTimeout(candidate.timer);
+  candidate.active = true;
+
+  const rect = candidate.card.getBoundingClientRect();
+  candidate.offsetX = clientX - rect.left;
+  candidate.offsetY = clientY - rect.top;
+  candidate.card.classList.add('dragging');
+
+  const ghost = candidate.card.cloneNode(true);
+  ghost.classList.add('board-drag-ghost');
+  ghost.style.width = `${rect.width}px`;
+  document.body.appendChild(ghost);
+  candidate.ghost = ghost;
+  positionBoardDragGhost(clientX, clientY);
+
+  document.querySelectorAll('.board-column').forEach((column) => {
+    const status = column.dataset.status;
+    column.classList.toggle('drop-allowed', canMoveTicket(candidate.ticket, status));
+    column.classList.toggle('drop-blocked', status !== candidate.ticket.status && !canMoveTicket(candidate.ticket, status));
+    column.classList.toggle('drop-current', status === candidate.ticket.status);
+  });
+  document.body.classList.add('board-dragging');
+}
+
+function positionBoardDragGhost(clientX, clientY) {
+  const candidate = boardDragCandidate;
+  if (!candidate?.ghost) return;
+  candidate.ghost.style.left = `${clientX - candidate.offsetX}px`;
+  candidate.ghost.style.top = `${clientY - candidate.offsetY}px`;
+}
+
+function updateBoardDropTarget(clientX, clientY) {
+  const candidate = boardDragCandidate;
+  if (!candidate?.active) return;
+
+  const column = document.elementFromPoint(clientX, clientY)?.closest('.board-column');
+  const status = column?.dataset.status || null;
+  candidate.dropStatus = status && canMoveTicket(candidate.ticket, status) ? status : null;
+
+  document.querySelectorAll('.board-column').forEach((item) => {
+    item.classList.toggle('drag-over', item === column && item.dataset.status === candidate.dropStatus);
+  });
+}
+
+function canMoveTicket(ticket, status) {
+  return status !== ticket.status && (STATUS_TRANSITIONS[ticket.status] || []).includes(status);
+}
+
+function cancelBoardDragCandidate() {
+  if (!boardDragCandidate) return;
+  clearTimeout(boardDragCandidate.timer);
+  boardDragCandidate = null;
+}
+
+function cleanupBoardDrag() {
+  const candidate = boardDragCandidate;
+  if (!candidate) return;
+  clearTimeout(candidate.timer);
+  candidate.card.classList.remove('dragging');
+  candidate.ghost?.remove();
+  document.body.classList.remove('board-dragging');
+  document.querySelectorAll('.board-column').forEach((column) => {
+    column.classList.remove('drag-over', 'drop-allowed', 'drop-blocked', 'drop-current');
+  });
+}
+
+async function moveTicketToStatus(ticket, status) {
+  let resolution;
+  if (status === 'resolved') {
+    resolution = window.prompt('Resolution note for the requester:');
+    if (!resolution?.trim()) return;
+  }
+
+  const previousStatus = ticket.status;
+  ticket.status = status;
+  renderTickets();
+
+  try {
+    const { ticket: updatedTicket } = await api(`/api/tickets/${ticket.id}`, {
+      method: 'PATCH',
+      body: { status, resolution },
+    });
+    state.tickets = state.tickets.map((item) => (item.id === updatedTicket.id ? updatedTicket : item));
+    await refresh();
+    showToast(`${updatedTicket.key} moved to ${label(status)}.`);
+  } catch (error) {
+    ticket.status = previousStatus;
+    renderTickets();
+    throw error;
+  }
 }
 
 function ticketCard(ticket) {
