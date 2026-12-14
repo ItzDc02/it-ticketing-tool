@@ -8,6 +8,7 @@ const state = {
   tickets: [],
   selectedTicket: null,
   suppressTicketClickUntil: 0,
+  refreshSequence: 0,
 };
 
 const STATUS_TRANSITIONS = {
@@ -47,7 +48,14 @@ async function init() {
   updateViewChrome();
   await refresh();
   const ticketId = new URLSearchParams(location.search).get('ticket');
-  if (ticketId) await openTicket(Number(ticketId));
+  if (ticketId) {
+    try {
+      await openTicket(Number(ticketId));
+    } catch (error) {
+      history.replaceState(null, '', '/');
+      showError(error);
+    }
+  }
 }
 
 function bindEvents() {
@@ -55,7 +63,7 @@ function bindEvents() {
     button.addEventListener('click', async () => {
       state.view = button.dataset.view;
       updateViewChrome();
-      await refresh();
+      await refresh().catch(showError);
     });
   });
 
@@ -75,6 +83,7 @@ function bindEvents() {
       const { ticket } = await api('/api/tickets', { method: 'POST', body: payload });
       els.createForm.reset();
       els.createDialog.close();
+      clearFilters();
       state.view = isAgent() ? 'unassigned' : 'my-requests';
       updateViewChrome();
       await refresh();
@@ -97,8 +106,12 @@ function bindEvents() {
   });
 
   els.demoUserSelect.addEventListener('change', async () => {
+    const previousEmail = state.me?.email;
     try {
       await api('/api/session', { method: 'POST', body: { email: els.demoUserSelect.value } });
+      if (els.ticketDialog.open) els.ticketDialog.close();
+      state.selectedTicket = null;
+      history.replaceState(null, '', '/');
       await loadMe();
       populateOptions();
       state.view = isAgent() ? 'unassigned' : 'my-requests';
@@ -106,7 +119,14 @@ function bindEvents() {
       await refresh();
       showToast(`Now viewing as ${state.me.name}.`);
     } catch (error) {
+      if (previousEmail) els.demoUserSelect.value = previousEmail;
       showError(error);
+    }
+  });
+
+  els.ticketDialog.addEventListener('close', () => {
+    if (new URLSearchParams(location.search).has('ticket')) {
+      history.replaceState(null, '', '/');
     }
   });
 }
@@ -157,7 +177,15 @@ function fillSelect(select, values, firstLabel) {
   select.value = current;
 }
 
+function clearFilters() {
+  els.searchInput.value = '';
+  els.statusFilter.value = '';
+  els.priorityFilter.value = '';
+  els.categoryFilter.value = '';
+}
+
 async function refresh() {
+  const sequence = ++state.refreshSequence;
   const params = new URLSearchParams({ view: state.view === 'board' ? 'all' : state.view });
   if (els.statusFilter.value) params.set('status', els.statusFilter.value);
   if (els.priorityFilter.value) params.set('priority', els.priorityFilter.value);
@@ -167,6 +195,7 @@ async function refresh() {
   const requests = [api(`/api/tickets?${params}`)];
   if (isAgent()) requests.push(api('/api/stats'));
   const [{ tickets }, stats] = await Promise.all(requests);
+  if (sequence !== state.refreshSequence) return;
   state.tickets = tickets;
   if (stats) renderStats(stats);
   renderTickets();
@@ -186,7 +215,7 @@ function renderTickets() {
   const boardMode = state.view === 'board';
   els.ticketList.hidden = boardMode;
   els.board.hidden = !boardMode;
-  els.emptyState.hidden = state.tickets.length > 0;
+  els.emptyState.hidden = boardMode || state.tickets.length > 0;
 
   if (boardMode) {
     els.board.innerHTML = state.options.statuses.map((status) => {
@@ -225,8 +254,12 @@ function renderTickets() {
 
 let boardDragCandidate = null;
 
+els.board.addEventListener('contextmenu', (event) => {
+  if (event.target.closest('.board-card')) event.preventDefault();
+});
+
 els.board.addEventListener('pointerdown', (event) => {
-  if (!isAgent() || event.button > 0) return;
+  if (!isAgent() || event.button > 0 || boardDragCandidate) return;
   const card = event.target.closest('.board-card');
   if (!card) return;
 
@@ -273,6 +306,7 @@ document.addEventListener('pointermove', (event) => {
 
   if (!candidate.active) return;
   event.preventDefault();
+  autoScrollBoard(event.clientX);
   positionBoardDragGhost(event.clientX, event.clientY);
   updateBoardDropTarget(event.clientX, event.clientY);
 }, { passive: false });
@@ -297,6 +331,19 @@ document.addEventListener('pointercancel', (event) => {
   cleanupBoardDrag();
   boardDragCandidate = null;
 });
+
+window.addEventListener('blur', () => {
+  if (!boardDragCandidate) return;
+  cleanupBoardDrag();
+  boardDragCandidate = null;
+});
+
+function autoScrollBoard(clientX) {
+  const rect = els.board.getBoundingClientRect();
+  const edge = 72;
+  if (clientX < rect.left + edge) els.board.scrollLeft -= 18;
+  else if (clientX > rect.right - edge) els.board.scrollLeft += 18;
+}
 
 function activateBoardDrag(clientX, clientY) {
   const candidate = boardDragCandidate;
@@ -371,8 +418,8 @@ function cleanupBoardDrag() {
 async function moveTicketToStatus(ticket, status) {
   let resolution;
   if (status === 'resolved') {
-    resolution = window.prompt('Resolution note for the requester:');
-    if (!resolution?.trim()) return;
+    resolution = window.prompt('Resolution note for the requester:')?.trim();
+    if (!resolution) return;
   }
 
   const previousStatus = ticket.status;
@@ -476,14 +523,14 @@ function renderTicketDetail(ticket) {
       </div>
 
       <aside class="detail-panel">
-        ${agent && ticket.assigneeEmail !== state.me.email ? '<button class="primary-button" id="assignToMeButton" type="button">Assign to me</button>' : ''}
+        ${agent && !['resolved', 'closed'].includes(ticket.status) && ticket.assigneeEmail !== state.me.email ? '<button class="primary-button" id="assignToMeButton" type="button">Assign to me</button>' : ''}
         ${agent ? `
           <label>Assignee
-            <select id="assigneeSelect">${assigneeOptions}</select>
+            <select id="assigneeSelect" ${['resolved', 'closed'].includes(ticket.status) ? 'disabled title="Reopen this ticket before changing its assignee"' : ''}>${assigneeOptions}</select>
           </label>
           <label>Status
             <select id="statusSelect">
-              ${state.options.statuses.map((status) => `<option value="${status}" ${status === ticket.status ? 'selected' : ''}>${label(status)}</option>`).join('')}
+              ${state.options.statuses.map((status) => `<option value="${status}" ${status === ticket.status ? 'selected' : ''} ${status !== ticket.status && !(STATUS_TRANSITIONS[ticket.status] || []).includes(status) ? 'disabled' : ''}>${label(status)}</option>`).join('')}
             </select>
           </label>
           <label>Priority
@@ -521,6 +568,9 @@ function renderTicketDetail(ticket) {
 
   document.getElementById('commentForm').addEventListener('submit', async (event) => {
     event.preventDefault();
+    const submit = event.currentTarget.querySelector('[type="submit"]');
+    if (submit.disabled) return;
+    submit.disabled = true;
     const form = new FormData(event.currentTarget);
     try {
       const { ticket: updated } = await api(`/api/tickets/${ticket.id}/comments`, {
@@ -533,6 +583,8 @@ function renderTicketDetail(ticket) {
       showToast('Comment added.');
     } catch (error) {
       showError(error);
+    } finally {
+      submit.disabled = false;
     }
   });
 
@@ -549,7 +601,7 @@ function renderTicketDetail(ticket) {
       const status = event.target.value;
       let resolution;
       if (status === 'resolved') {
-        resolution = window.prompt('What fixed the issue? This resolution note will be visible to the requester.', ticket.resolution || '');
+        resolution = window.prompt('What fixed the issue? This resolution note will be visible to the requester.', ticket.resolution || '')?.trim();
         if (!resolution) {
           event.target.value = ticket.status;
           return;
@@ -580,6 +632,8 @@ function renderTicketDetail(ticket) {
 }
 
 async function mutateTicket(path, options, message) {
+  const controls = [...els.ticketDetail.querySelectorAll('.detail-panel button, .detail-panel select')];
+  controls.forEach((control) => { control.disabled = true; });
   try {
     const { ticket } = await api(path, options);
     state.selectedTicket = ticket;

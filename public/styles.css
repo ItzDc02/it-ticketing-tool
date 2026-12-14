@@ -134,7 +134,7 @@ select:focus, input:focus, textarea:focus, .search-box:focus-within { border-col
 .board-card {
   width: 100%; display: grid; gap: 8px; margin-bottom: 10px; padding: 13px; text-align: left;
   background: white; border: 1px solid var(--border); border-radius: 13px;
-  cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none;
+  cursor: grab; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
   transition: border-color .15s ease, box-shadow .15s ease, opacity .15s ease, transform .15s ease;
 }
 .board-card:hover { border-color: #a5b4fc; box-shadow: 0 8px 22px rgba(16, 24, 40, .08); }

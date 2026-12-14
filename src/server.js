@@ -22,7 +22,7 @@ const config = {
     ? path.resolve(ROOT, process.env.DATABASE_PATH)
     : (isVercel ? '/tmp/queuedesk/tickets.db' : path.resolve(ROOT, './data/tickets.db')),
   authMode: (process.env.AUTH_MODE || 'demo').toLowerCase(),
-  allowedDomains: splitList(process.env.ALLOWED_EMAIL_DOMAINS),
+  allowedDomains: splitList(process.env.ALLOWED_EMAIL_DOMAINS).map((domain) => domain.toLowerCase()),
   agentEmails: splitList(process.env.AGENT_EMAILS).map((email) => email.toLowerCase()),
   adminEmails: splitList(process.env.ADMIN_EMAILS).map((email) => email.toLowerCase()),
   googleChatWebhookUrl: process.env.GOOGLE_CHAT_WEBHOOK_URL || '',
@@ -69,6 +69,7 @@ const db = new DatabaseSync(config.databasePath);
 db.exec(`
   PRAGMA journal_mode = WAL;
   PRAGMA foreign_keys = ON;
+  PRAGMA busy_timeout = 5000;
 
   CREATE TABLE IF NOT EXISTS counters (
     name TEXT PRIMARY KEY,
@@ -155,7 +156,7 @@ const server = http.createServer(async (req, res) => {
 
     return serveStatic(req, res, url.pathname);
   } catch (error) {
-    console.error(error);
+    if (!error.statusCode || error.statusCode >= 500) console.error(error);
     if (!res.headersSent) sendJson(res, error.statusCode || 500, { error: error.publicMessage || 'Something went wrong.' });
   }
 });
@@ -175,8 +176,9 @@ async function handleApi(req, res, url) {
   if (req.method === 'POST' && url.pathname === '/api/session') {
     if (config.authMode !== 'demo') throw httpError(403, 'Demo user switching is disabled.');
     const body = await readJson(req);
-    const user = demoUsers.find((candidate) => candidate.email === String(body.email || '').toLowerCase())
-      || agents.find((candidate) => candidate.email === String(body.email || '').toLowerCase());
+    const email = typeof body.email === 'string' ? body.email.trim().toLowerCase() : '';
+    const user = demoUsers.find((candidate) => candidate.email === email)
+      || agents.find((candidate) => candidate.email === email);
     if (!user) throw httpError(400, 'Unknown demo user.');
     const secureCookie = isVercel || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
     res.setHeader('Set-Cookie', `queuedesk_demo_user=${encodeURIComponent(user.email)}; Path=/; HttpOnly; SameSite=Lax${secureCookie}`);
@@ -250,7 +252,8 @@ async function handleApi(req, res, url) {
       const ticket = updateTicket(user, before, body);
       if (before.assignee_email !== ticket.assignee_email && ticket.assignee_email) {
         await notify('ticket_assigned', ticket, user);
-      } else if (before.status !== ticket.status) {
+      }
+      if (before.status !== ticket.status) {
         await notify('ticket_status_changed', ticket, user, { previousStatus: before.status });
       }
       return sendJson(res, 200, { ticket: getTicketForUser(user, ticket.id) });
@@ -281,8 +284,10 @@ async function handleApi(req, res, url) {
 function createTicket(user, body) {
   const title = cleanText(body.title, 'Title', 8, 160);
   const description = cleanText(body.description, 'Description', 10, 5000);
-  const category = enumValue(body.category, CATEGORIES, 'other');
-  const priority = enumValue(body.priority, PRIORITIES, 'medium');
+  const category = enumValue(body.category, CATEGORIES, Object.hasOwn(body, 'category') ? null : 'other');
+  if (!category) throw httpError(400, 'Invalid category.');
+  const priority = enumValue(body.priority, PRIORITIES, Object.hasOwn(body, 'priority') ? null : 'medium');
+  if (!priority) throw httpError(400, 'Invalid priority.');
   const location = optionalText(body.location, 120);
   const device = optionalText(body.device, 160);
   const now = new Date();
@@ -312,13 +317,21 @@ function updateTicket(user, before, body) {
 
   if (Object.hasOwn(body, 'assigneeEmail')) {
     requireAgent(user);
-    const assigneeEmail = body.assigneeEmail ? String(body.assigneeEmail).toLowerCase() : null;
+    if (body.assigneeEmail !== null && typeof body.assigneeEmail !== 'string') {
+      throw httpError(400, 'Assignee must be an email address or null.');
+    }
+    const assigneeEmail = body.assigneeEmail ? body.assigneeEmail.trim().toLowerCase() : null;
     const assignee = assigneeEmail ? agents.find((agent) => agent.email === assigneeEmail) : null;
     if (assigneeEmail && !assignee) throw httpError(400, 'That assignee is not a configured IT agent.');
-    updates.assignee_email = assigneeEmail;
-    updates.assignee_name = assignee ? assignee.name : null;
-    activity.push(assignee ? `Assigned to ${assignee.name}.` : 'Returned to the unassigned bucket.');
-    if (assignee && before.status === 'new' && !Object.hasOwn(body, 'status')) updates.status = 'triaged';
+    if (assigneeEmail !== before.assignee_email) {
+      if (['resolved', 'closed'].includes(before.status)) {
+        throw httpError(409, 'Reopen this ticket before changing its assignee.');
+      }
+      updates.assignee_email = assigneeEmail;
+      updates.assignee_name = assignee ? assignee.name : null;
+      activity.push(assignee ? `Assigned to ${assignee.name}.` : 'Returned to the unassigned bucket.');
+      if (assignee && before.status === 'new' && !Object.hasOwn(body, 'status')) updates.status = 'triaged';
+    }
   }
 
   if (Object.hasOwn(body, 'status')) {
@@ -343,6 +356,10 @@ function updateTicket(user, before, body) {
       if (status === 'in_progress' && ['resolved', 'closed'].includes(before.status)) {
         updates.resolved_at = null;
       }
+    } else if (status === 'resolved' && Object.hasOwn(body, 'resolution')) {
+      requireAgent(user);
+      updates.resolution = cleanText(body.resolution, 'Resolution', 5, 2000);
+      activity.push('Resolution note updated.');
     }
   }
 
@@ -369,7 +386,11 @@ function updateTicket(user, before, body) {
 
   if (Object.hasOwn(body, 'resolution') && !Object.hasOwn(body, 'status')) {
     requireAgent(user);
-    updates.resolution = optionalText(body.resolution, 2000);
+    const resolution = optionalText(body.resolution, 2000);
+    if (resolution !== before.resolution) {
+      updates.resolution = resolution;
+      activity.push(resolution ? 'Resolution note updated.' : 'Resolution note cleared.');
+    }
   }
 
   if (Object.keys(updates).length === 0) return before;
@@ -388,6 +409,9 @@ function updateTicket(user, before, body) {
 
 function addComment(user, ticket, body) {
   const text = cleanText(body.body, 'Comment', 1, 5000);
+  if (Object.hasOwn(body, 'internal') && typeof body.internal !== 'boolean') {
+    throw httpError(400, 'Internal must be true or false.');
+  }
   const internal = Boolean(body.internal);
   if (internal) requireAgent(user);
   const now = new Date().toISOString();
@@ -407,6 +431,9 @@ function addComment(user, ticket, body) {
 
 function listTickets(user, params) {
   const view = params.get('view') || (isAgent(user) ? 'unassigned' : 'my-requests');
+  if (!['unassigned', 'mine', 'all-open', 'my-requests', 'all'].includes(view)) {
+    throw httpError(400, 'Invalid ticket view.');
+  }
   const clauses = [];
   const values = [];
 
@@ -425,8 +452,6 @@ function listTickets(user, params) {
   } else if (view === 'my-requests') {
     clauses.push('requester_email = ?');
     values.push(user.email);
-  } else if (view !== 'all') {
-    throw httpError(400, 'Invalid ticket view.');
   }
 
   const status = params.get('status');
@@ -449,9 +474,14 @@ function listTickets(user, params) {
   }
   const query = (params.get('q') || '').trim();
   if (query) {
-    clauses.push('(key LIKE ? OR title LIKE ? OR description LIKE ? OR requester_email LIKE ? OR assignee_email LIKE ?)');
-    const like = `%${query}%`;
-    values.push(like, like, like, like, like);
+    clauses.push(`(
+      key LIKE ? ESCAPE '\\' OR title LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\'
+      OR requester_email LIKE ? ESCAPE '\\' OR requester_name LIKE ? ESCAPE '\\'
+      OR assignee_email LIKE ? ESCAPE '\\' OR assignee_name LIKE ? ESCAPE '\\'
+    )`);
+    const escaped = query.replace(/[\\%_]/g, (character) => `\\${character}`);
+    const like = `%${escaped}%`;
+    values.push(like, like, like, like, like, like, like);
   }
 
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
@@ -495,13 +525,15 @@ function getTicketForUser(user, id) {
 
 function getStats(user) {
   const one = (sql, ...values) => db.prepare(sql).get(...values).count;
+  const startOfToday = new Date();
+  startOfToday.setHours(0, 0, 0, 0);
   return {
     unassigned: one(`SELECT COUNT(*) AS count FROM tickets WHERE assignee_email IS NULL AND status IN (${OPEN_STATUSES.map(() => '?').join(',')})`, ...OPEN_STATUSES),
     mine: one(`SELECT COUNT(*) AS count FROM tickets WHERE assignee_email = ? AND status IN (${OPEN_STATUSES.map(() => '?').join(',')})`, user.email, ...OPEN_STATUSES),
     allOpen: one(`SELECT COUNT(*) AS count FROM tickets WHERE status IN (${OPEN_STATUSES.map(() => '?').join(',')})`, ...OPEN_STATUSES),
     criticalOpen: one(`SELECT COUNT(*) AS count FROM tickets WHERE priority = 'critical' AND status IN (${OPEN_STATUSES.map(() => '?').join(',')})`, ...OPEN_STATUSES),
     overdue: one(`SELECT COUNT(*) AS count FROM tickets WHERE due_at < ? AND status IN (${OPEN_STATUSES.map(() => '?').join(',')})`, new Date().toISOString(), ...OPEN_STATUSES),
-    resolvedToday: one("SELECT COUNT(*) AS count FROM tickets WHERE resolved_at >= date('now')"),
+    resolvedToday: one('SELECT COUNT(*) AS count FROM tickets WHERE resolved_at >= ?', startOfToday.toISOString()),
   };
 }
 
@@ -519,7 +551,13 @@ async function notify(event, ticket, actor, extra = {}) {
 }
 
 async function sendGoogleChat(event, ticket, actor, extra) {
-  const url = new URL(config.googleChatWebhookUrl);
+  let url;
+  try {
+    url = new URL(config.googleChatWebhookUrl);
+  } catch {
+    recordNotification(ticket.id, event, 'google_chat', 'IT space', 'failed', 'Invalid Google Chat webhook URL.');
+    return { channel: 'google_chat', status: 'failed', error: 'Invalid Google Chat webhook URL.' };
+  }
   if (!url.searchParams.has('messageReplyOption')) {
     url.searchParams.set('messageReplyOption', 'REPLY_MESSAGE_FALLBACK_TO_NEW_THREAD');
   }
@@ -588,7 +626,25 @@ async function sendEmail(event, ticket, actor, recipients, extra) {
           'Content-Type': 'application/json',
           ...(config.emailWebhookToken ? { Authorization: `Bearer ${config.emailWebhookToken}` } : {}),
         },
-        body: JSON.stringify({ to: recipients, subject, text, event, ticket: mapTicket(ticket) }),
+        body: JSON.stringify({
+          to: recipients,
+          subject,
+          text,
+          event,
+          ticket: {
+            id: ticket.id,
+            key: ticket.key,
+            title: ticket.title,
+            category: ticket.category,
+            priority: ticket.priority,
+            status: ticket.status,
+            requesterEmail: ticket.requester_email,
+            requesterName: ticket.requester_name,
+            assigneeEmail: ticket.assignee_email,
+            assigneeName: ticket.assignee_name,
+            url: link,
+          },
+        }),
         signal: AbortSignal.timeout(8000),
       });
       if (!response.ok) throw new Error(`Email webhook returned HTTP ${response.status}`);
@@ -661,6 +717,7 @@ function authenticate(req) {
       || '',
     ).trim().toLowerCase();
     if (!email) throw httpError(401, 'No authenticated user was supplied by the SSO proxy.');
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw httpError(401, 'The SSO proxy supplied an invalid email address.');
     if (config.allowedDomains.length && !config.allowedDomains.includes(email.split('@').pop())) {
       throw httpError(403, 'This email domain is not allowed.');
     }
@@ -673,25 +730,36 @@ function authenticate(req) {
 
 function buildAgents() {
   const byEmail = new Map();
+  const configuredEmails = new Set([...config.agentEmails, ...config.adminEmails]);
+  if (config.authMode === 'demo') {
+    for (const user of demoUsers.slice(1)) configuredEmails.add(user.email);
+  }
+
   try {
     const parsed = JSON.parse(process.env.AGENTS_JSON || '[]');
     if (Array.isArray(parsed)) {
       for (const agent of parsed) {
-        if (agent?.email) byEmail.set(String(agent.email).toLowerCase(), {
-          email: String(agent.email).toLowerCase(),
-          name: String(agent.name || nameFromEmail(agent.email)),
-        });
+        const email = String(agent?.email || '').trim().toLowerCase();
+        // AGENTS_JSON supplies display names only. Access still comes from
+        // AGENT_EMAILS / ADMIN_EMAILS (or the built-in demo users in demo mode).
+        if (email && configuredEmails.has(email)) {
+          byEmail.set(email, {
+            email,
+            name: String(agent.name || nameFromEmail(email)),
+          });
+        }
       }
     }
   } catch {
     console.warn('AGENTS_JSON is not valid JSON; ignoring it.');
   }
-  for (const email of [...config.agentEmails, ...config.adminEmails]) {
-    if (!byEmail.has(email)) byEmail.set(email, { email, name: nameFromEmail(email) });
-  }
-  if (config.authMode === 'demo') {
-    for (const user of demoUsers.slice(1)) {
-      if (!byEmail.has(user.email)) byEmail.set(user.email, user);
+
+  for (const email of configuredEmails) {
+    if (!byEmail.has(email)) {
+      const demoUser = config.authMode === 'demo'
+        ? demoUsers.find((user) => user.email === email)
+        : null;
+      byEmail.set(email, demoUser || { email, name: nameFromEmail(email) });
     }
   }
   return [...byEmail.values()].sort((a, b) => a.name.localeCompare(b.name));
@@ -705,8 +773,12 @@ function allDemoUsers() {
 
 function roleFor(email) {
   const normalized = String(email).toLowerCase();
-  if (config.adminEmails.includes(normalized) || normalized === 'admin@example.com') return 'admin';
-  if (config.agentEmails.includes(normalized) || agents.some((agent) => agent.email === normalized)) return 'agent';
+  if (config.adminEmails.includes(normalized)) return 'admin';
+  if (config.agentEmails.includes(normalized)) return 'agent';
+  if (config.authMode === 'demo') {
+    if (normalized === 'admin@example.com') return 'admin';
+    if (demoUsers.slice(1).some((user) => user.email === normalized)) return 'agent';
+  }
   return 'requester';
 }
 
@@ -755,13 +827,20 @@ function mapTicket(ticket) {
 }
 
 function nextTicketKey() {
-  const row = db.prepare("SELECT value FROM counters WHERE name = 'ticket'").get();
-  const next = row ? row.value + 1 : 1001;
-  db.prepare(`
-    INSERT INTO counters (name, value) VALUES ('ticket', ?)
-    ON CONFLICT(name) DO UPDATE SET value = excluded.value
-  `).run(next);
-  return `IT-${next}`;
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const row = db.prepare("SELECT value FROM counters WHERE name = 'ticket'").get();
+    const next = row ? row.value + 1 : 1001;
+    db.prepare(`
+      INSERT INTO counters (name, value) VALUES ('ticket', ?)
+      ON CONFLICT(name) DO UPDATE SET value = excluded.value
+    `).run(next);
+    db.exec('COMMIT');
+    return `IT-${next}`;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
 }
 
 function addActivity(ticketId, actor, action, details, internal = false) {
@@ -810,11 +889,18 @@ function seedDemoTickets() {
 }
 
 function serveStatic(req, res, pathname) {
+  if (!['GET', 'HEAD'].includes(req.method)) throw httpError(405, 'Method not allowed.');
   const requested = pathname === '/' ? '/index.html' : pathname;
-  const filePath = path.normalize(path.join(ROOT, 'public', requested));
-  if (!filePath.startsWith(path.join(ROOT, 'public'))) throw httpError(403, 'Forbidden.');
+  const publicDir = path.join(ROOT, 'public');
+  const filePath = path.normalize(path.join(publicDir, requested));
+  if (filePath !== publicDir && !filePath.startsWith(`${publicDir}${path.sep}`)) {
+    throw httpError(403, 'Forbidden.');
+  }
   if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
-    return serveStatic(req, res, '/');
+    // Keep the single-page app fallback for extensionless routes, but return a
+    // real 404 for missing assets so stale/broken deployments are visible.
+    if (!path.extname(pathname)) return serveStatic(req, res, '/');
+    throw httpError(404, 'File not found.');
   }
   const types = {
     '.html': 'text/html; charset=utf-8',
@@ -826,7 +912,7 @@ function serveStatic(req, res, pathname) {
   };
   res.writeHead(200, {
     'Content-Type': types[path.extname(filePath)] || 'application/octet-stream',
-    'Cache-Control': path.extname(filePath) === '.html' ? 'no-cache' : 'public, max-age=3600',
+    'Cache-Control': 'no-cache',
   });
   if (req.method === 'HEAD') return res.end();
   fs.createReadStream(filePath).pipe(res);
@@ -841,11 +927,16 @@ async function readJson(req) {
     chunks.push(chunk);
   }
   if (!chunks.length) return {};
+  let parsed;
   try {
-    return JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   } catch {
     throw httpError(400, 'Request body must be valid JSON.');
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw httpError(400, 'Request body must be a JSON object.');
+  }
+  return parsed;
 }
 
 function sendJson(res, status, value) {
@@ -869,9 +960,22 @@ function setSecurityHeaders(res) {
 function assertSameOrigin(req) {
   const origin = req.headers.origin;
   if (!origin) return;
-  const host = req.headers.host;
+
+  const allowedHosts = new Set([req.headers.host].filter(Boolean));
   try {
-    if (new URL(origin).host !== host) throw httpError(403, 'Cross-origin requests are not allowed.');
+    allowedHosts.add(new URL(config.baseUrl).host);
+  } catch {
+    // A malformed APP_BASE_URL should not make every request fail here.
+  }
+  if (config.authMode === 'proxy' || isVercel) {
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+    if (forwardedHost) allowedHosts.add(forwardedHost);
+  }
+
+  try {
+    if (!allowedHosts.has(new URL(origin).host)) {
+      throw httpError(403, 'Cross-origin requests are not allowed.');
+    }
   } catch (error) {
     if (error.statusCode) throw error;
     throw httpError(403, 'Invalid Origin header.');
@@ -892,6 +996,9 @@ function publicUser(user) {
 }
 
 function cleanText(value, field, min, max) {
+  if (value !== undefined && value !== null && typeof value !== 'string') {
+    throw httpError(400, `${field} must be text.`);
+  }
   const text = String(value || '').trim();
   if (text.length < min) throw httpError(400, `${field} must be at least ${min} characters.`);
   if (text.length > max) throw httpError(400, `${field} must be ${max} characters or fewer.`);
@@ -899,6 +1006,9 @@ function cleanText(value, field, min, max) {
 }
 
 function optionalText(value, max) {
+  if (value !== undefined && value !== null && typeof value !== 'string') {
+    throw httpError(400, 'A field must be text.');
+  }
   const text = String(value || '').trim();
   if (!text) return null;
   if (text.length > max) throw httpError(400, `A field exceeds ${max} characters.`);
@@ -944,7 +1054,14 @@ function parseCookies(header) {
   return Object.fromEntries(header.split(';').map((part) => {
     const index = part.indexOf('=');
     if (index === -1) return [part.trim(), ''];
-    return [part.slice(0, index).trim(), decodeURIComponent(part.slice(index + 1).trim())];
+    const rawValue = part.slice(index + 1).trim();
+    let value = rawValue;
+    try {
+      value = decodeURIComponent(rawValue);
+    } catch {
+      // Ignore malformed cookie encoding instead of failing the request.
+    }
+    return [part.slice(0, index).trim(), value];
   }).filter(([key]) => key));
 }
 
