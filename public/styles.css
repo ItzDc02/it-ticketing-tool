@@ -15,6 +15,8 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html, body { max-width: 100%; overflow-x: hidden; }
 body { margin: 0; background: var(--bg); color: var(--text); }
 button, input, select, textarea { font: inherit; }
 button { cursor: pointer; }
@@ -81,9 +83,11 @@ button { cursor: pointer; }
 .stat-card.danger strong { color: var(--danger); }
 
 .toolbar { display: grid; grid-template-columns: minmax(240px, 1fr) repeat(3, minmax(145px, 190px)); gap: 10px; margin-bottom: 16px; }
-.search-box { display: flex; align-items: center; gap: 8px; padding: 0 13px; background: white; border: 1px solid var(--border); border-radius: 11px; color: var(--muted); }
-.search-box input { width: 100%; border: 0; outline: 0; padding: 12px 0; background: transparent; }
+.toolbar > * { min-width: 0; }
+.search-box { min-width: 0; display: flex; align-items: center; gap: 8px; padding: 0 13px; background: white; border: 1px solid var(--border); border-radius: 11px; color: var(--muted); }
+.search-box input { width: 100%; min-width: 0; border: 0; outline: 0; padding: 12px 0; background: transparent; }
 select, input, textarea {
+  width: 100%; min-width: 0;
   border: 1px solid var(--border); border-radius: 11px; background: white; color: var(--text);
   padding: 11px 12px; outline: none;
 }
@@ -123,13 +127,13 @@ select:focus, input:focus, textarea:focus, .search-box:focus-within { border-col
 .empty-state h2 { margin: 0 0 7px; }
 .empty-state p { margin: 0; color: var(--muted); }
 
-.dialog { width: min(680px, calc(100vw - 28px)); max-height: calc(100vh - 36px); overflow-y: auto; border: 0; border-radius: 20px; padding: 26px; box-shadow: var(--shadow); }
+.dialog { width: min(680px, calc(100vw - 28px)); max-height: calc(100vh - 36px); overflow-x: hidden; overflow-y: auto; border: 0; border-radius: 20px; padding: 26px; box-shadow: var(--shadow); }
 .dialog::backdrop { background: rgba(15, 23, 42, .58); backdrop-filter: blur(3px); }
 .ticket-dialog { width: min(880px, calc(100vw - 28px)); }
 .dialog-header { display: flex; justify-content: space-between; gap: 20px; align-items: flex-start; margin-bottom: 22px; }
 .dialog-header h2 { margin: 5px 0 0; font-size: 27px; letter-spacing: -0.03em; }
 .icon-button { width: 38px; height: 38px; border: 1px solid var(--border); border-radius: 50%; background: white; font-size: 24px; line-height: 1; }
-form label { display: grid; gap: 7px; margin-bottom: 16px; font-weight: 750; }
+form label { min-width: 0; display: grid; gap: 7px; margin-bottom: 16px; font-weight: 750; }
 form label span { font-size: 14px; }
 textarea { resize: vertical; line-height: 1.5; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }

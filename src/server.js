@@ -903,7 +903,11 @@ function enumValue(value, allowed, fallback) {
 }
 
 function label(value) {
-  return String(value || '').replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
+  return String(value || '')
+    .replaceAll('_', ' ')
+    .replace(/\b\w/g, (letter) => letter.toUpperCase())
+    .replace(/\bVpn\b/g, 'VPN')
+    .replace(/\bIt\b/g, 'IT');
 }
 
 function escapeChat(value) {
