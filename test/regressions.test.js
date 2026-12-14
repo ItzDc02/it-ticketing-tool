@@ -130,6 +130,45 @@ test('regression fixes for validation, search, workflow, and static files', asyn
   });
   assert.equal(assignResolved.status, 409);
 
+  const requesterComment = await request(`/api/tickets/${ticketId}/comments`, {
+    method: 'POST',
+    cookie: requester,
+    body: { body: 'This is still happening after the fix.', internal: false },
+  });
+  assert.equal(requesterComment.status, 201, requesterComment.text);
+  assert.equal(requesterComment.data.ticket.status, 'in_progress', 'requester comment should reopen a resolved ticket');
+
+  const returned = await request(`/api/tickets/${ticketId}`, {
+    method: 'PATCH',
+    cookie: agent,
+    body: { assigneeEmail: 'agent1@example.com', status: 'triaged' },
+  });
+  assert.equal(returned.status, 200, returned.text);
+  const backToBucket = await request(`/api/tickets/${ticketId}`, {
+    method: 'PATCH',
+    cookie: agent,
+    body: { assigneeEmail: null },
+  });
+  assert.equal(backToBucket.data.ticket.status, 'new', 'returning a triaged ticket to the bucket should reset it to New');
+  assert.equal(backToBucket.data.ticket.assigneeEmail, null);
+
+  const closed = await request(`/api/tickets/${ticketId}`, {
+    method: 'PATCH',
+    cookie: agent,
+    body: { status: 'closed' },
+  });
+  assert.equal(closed.status, 200, closed.text);
+  const closedComment = await request(`/api/tickets/${ticketId}/comments`, {
+    method: 'POST',
+    cookie: agent,
+    body: { body: 'Comment after closure', internal: false },
+  });
+  assert.equal(closedComment.status, 409);
+
+  const listResult = await request('/api/tickets?view=all', { cookie: agent });
+  assert.equal(typeof listResult.data.total, 'number');
+  assert.equal(listResult.data.truncated, false);
+
   const invalidView = await request('/api/tickets?view=bogus', { cookie: requester });
   assert.equal(invalidView.status, 400);
 

@@ -97,12 +97,14 @@
         </select>
       </section>
 
+      <p id="listNotice" class="list-notice" hidden></p>
       <section id="ticketList" class="ticket-list" aria-live="polite"></section>
       <section id="board" class="board" hidden></section>
       <div id="emptyState" class="empty-state" hidden>
         <div class="empty-icon">✓</div>
         <h2>Nothing here</h2>
         <p>No tickets match this view and filter combination.</p>
+        <button class="secondary-button" id="clearFiltersButton" type="button">Clear search and filters</button>
       </div>
     </main>
   </div>

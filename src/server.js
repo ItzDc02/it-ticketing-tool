@@ -207,7 +207,7 @@ async function handleApi(req, res, url) {
   }
 
   if (req.method === 'GET' && url.pathname === '/api/tickets') {
-    return sendJson(res, 200, { tickets: listTickets(user, url.searchParams) });
+    return sendJson(res, 200, listTickets(user, url.searchParams));
   }
 
   if (req.method === 'POST' && url.pathname === '/api/tickets') {
@@ -274,6 +274,9 @@ async function handleApi(req, res, url) {
       assertCanView(user, ticket);
       const comment = addComment(user, ticket, body);
       if (!comment.internal) await notify('ticket_comment', getTicketRow(ticketId), user);
+      if (comment.reopened) {
+        await notify('ticket_status_changed', getTicketRow(ticketId), user, { previousStatus: 'resolved' });
+      }
       return sendJson(res, 201, { ticket: getTicketForUser(user, ticketId) });
     }
   }
@@ -331,6 +334,10 @@ function updateTicket(user, before, body) {
       updates.assignee_name = assignee ? assignee.name : null;
       activity.push(assignee ? `Assigned to ${assignee.name}.` : 'Returned to the unassigned bucket.');
       if (assignee && before.status === 'new' && !Object.hasOwn(body, 'status')) updates.status = 'triaged';
+      if (!assignee && before.status === 'triaged' && !Object.hasOwn(body, 'status')) {
+        updates.status = 'new';
+        activity.push('Status changed from Triaged to New.');
+      }
     }
   }
 
@@ -413,6 +420,9 @@ function addComment(user, ticket, body) {
     throw httpError(400, 'Internal must be true or false.');
   }
   const internal = Boolean(body.internal);
+  if (ticket.status === 'closed') {
+    throw httpError(409, 'Reopen this ticket before adding a comment.');
+  }
   if (internal) requireAgent(user);
   const now = new Date().toISOString();
   const result = db.prepare(`
@@ -420,13 +430,21 @@ function addComment(user, ticket, body) {
     VALUES (?, ?, ?, ?, ?, ?)
   `).run(ticket.id, user.email, user.name, text, internal ? 1 : 0, now);
 
-  if (isAgent(user) && !ticket.first_response_at && user.email !== ticket.requester_email) {
+  const reopened = ticket.status === 'resolved' && !internal && !isAgent(user);
+  if (reopened) {
+    db.prepare("UPDATE tickets SET status = 'in_progress', resolved_at = NULL, updated_at = ? WHERE id = ?")
+      .run(now, ticket.id);
+  } else if (isAgent(user) && !ticket.first_response_at && user.email !== ticket.requester_email) {
     db.prepare('UPDATE tickets SET first_response_at = ?, updated_at = ? WHERE id = ?').run(now, now, ticket.id);
   } else {
     db.prepare('UPDATE tickets SET updated_at = ? WHERE id = ?').run(now, ticket.id);
   }
   addActivity(ticket.id, user, internal ? 'internal_note' : 'comment', internal ? 'Added an internal note.' : 'Added a comment.', internal);
-  return db.prepare('SELECT * FROM comments WHERE id = ?').get(Number(result.lastInsertRowid));
+  if (reopened) addActivity(ticket.id, user, 'updated', 'Status changed from Resolved to In Progress.');
+  return {
+    ...db.prepare('SELECT * FROM comments WHERE id = ?').get(Number(result.lastInsertRowid)),
+    reopened,
+  };
 }
 
 function listTickets(user, params) {
@@ -485,13 +503,14 @@ function listTickets(user, params) {
   }
 
   const where = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+  const total = db.prepare(`SELECT COUNT(*) AS count FROM tickets ${where}`).get(...values).count;
   const rows = db.prepare(`
     SELECT * FROM tickets ${where}
     ORDER BY CASE priority WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END,
              created_at ASC
     LIMIT 300
   `).all(...values);
-  return rows.map(mapTicket);
+  return { tickets: rows.map(mapTicket), total, truncated: total > rows.length };
 }
 
 function getTicketForUser(user, id) {

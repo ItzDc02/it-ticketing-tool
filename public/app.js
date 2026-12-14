@@ -9,6 +9,7 @@ const state = {
   selectedTicket: null,
   suppressTicketClickUntil: 0,
   refreshSequence: 0,
+  ticketHistoryPushed: false,
 };
 
 const STATUS_TRANSITIONS = {
@@ -34,7 +35,7 @@ const els = Object.fromEntries([
   'userEmail', 'userRole', 'viewEyebrow', 'viewTitle', 'viewSubtitle', 'notificationState',
   'statsSection', 'statUnassigned', 'statMine', 'statAllOpen', 'statOverdue', 'unassignedCount',
   'mineCount', 'allOpenCount', 'searchInput', 'statusFilter', 'priorityFilter', 'categoryFilter',
-  'ticketList', 'board', 'emptyState', 'createDialog', 'createForm', 'createCategory',
+  'ticketList', 'board', 'emptyState', 'listNotice', 'clearFiltersButton', 'createDialog', 'createForm', 'createCategory',
   'ticketDialog', 'ticketDetail', 'toast',
 ].map((id) => [id, document.getElementById(id)]));
 
@@ -50,7 +51,7 @@ async function init() {
   const ticketId = new URLSearchParams(location.search).get('ticket');
   if (ticketId) {
     try {
-      await openTicket(Number(ticketId));
+      await openTicket(Number(ticketId), { pushHistory: false });
     } catch (error) {
       history.replaceState(null, '', '/');
       showError(error);
@@ -69,6 +70,11 @@ function bindEvents() {
 
   els.openCreateButton.addEventListener('click', () => els.createDialog.showModal());
   els.refreshButton.addEventListener('click', () => refresh().catch(showError));
+  els.clearFiltersButton.addEventListener('click', () => {
+    clearFilters();
+    refresh().catch(showError);
+  });
+  els.createDialog.addEventListener('close', () => els.createForm.reset());
 
   document.querySelectorAll('[data-close-dialog]').forEach((button) => {
     button.addEventListener('click', () => button.closest('dialog').close());
@@ -76,6 +82,11 @@ function bindEvents() {
 
   els.createForm.addEventListener('submit', async (event) => {
     event.preventDefault();
+    const titleInput = els.createForm.elements.title;
+    const descriptionInput = els.createForm.elements.description;
+    titleInput.setCustomValidity(titleInput.value.trim().length >= 8 ? '' : 'Title must be at least 8 characters.');
+    descriptionInput.setCustomValidity(descriptionInput.value.trim().length >= 10 ? '' : 'Details must be at least 10 characters.');
+    if (!els.createForm.reportValidity()) return;
     const submit = els.createForm.querySelector('[type="submit"]');
     submit.disabled = true;
     try {
@@ -111,7 +122,9 @@ function bindEvents() {
       await api('/api/session', { method: 'POST', body: { email: els.demoUserSelect.value } });
       if (els.ticketDialog.open) els.ticketDialog.close();
       state.selectedTicket = null;
+      state.ticketHistoryPushed = false;
       history.replaceState(null, '', '/');
+      clearFilters();
       await loadMe();
       populateOptions();
       state.view = isAgent() ? 'unassigned' : 'my-requests';
@@ -125,8 +138,21 @@ function bindEvents() {
   });
 
   els.ticketDialog.addEventListener('close', () => {
+    moveToastToBody();
     if (new URLSearchParams(location.search).has('ticket')) {
       history.replaceState(null, '', '/');
+    }
+    state.ticketHistoryPushed = false;
+  });
+  els.createDialog.addEventListener('close', moveToastToBody);
+
+  window.addEventListener('popstate', async () => {
+    const ticketId = new URLSearchParams(location.search).get('ticket');
+    state.ticketHistoryPushed = false;
+    if (ticketId) {
+      await openTicket(Number(ticketId), { pushHistory: false }).catch(showError);
+    } else if (els.ticketDialog.open) {
+      els.ticketDialog.close();
     }
   });
 }
@@ -146,6 +172,7 @@ async function loadMe() {
   const channels = [];
   if (data.notifications.googleChatConfigured) channels.push('Google Chat');
   if (data.notifications.emailConfigured) channels.push('email');
+  els.notificationState.hidden = !isAgent();
   els.notificationState.textContent = channels.length
     ? `Pings: ${channels.join(' + ')}`
     : 'Pings not configured';
@@ -192,13 +219,29 @@ async function refresh() {
   if (els.categoryFilter.value) params.set('category', els.categoryFilter.value);
   if (els.searchInput.value.trim()) params.set('q', els.searchInput.value.trim());
 
-  const requests = [api(`/api/tickets?${params}`)];
-  if (isAgent()) requests.push(api('/api/stats'));
-  const [{ tickets }, stats] = await Promise.all(requests);
-  if (sequence !== state.refreshSequence) return;
-  state.tickets = tickets;
-  if (stats) renderStats(stats);
-  renderTickets();
+  els.refreshButton.disabled = true;
+  try {
+    const requests = [api(`/api/tickets?${params}`)];
+    if (isAgent()) requests.push(api('/api/stats'));
+    const [ticketResult, stats] = await Promise.all(requests);
+    if (sequence !== state.refreshSequence) return;
+    state.tickets = ticketResult.tickets;
+    els.listNotice.hidden = !ticketResult.truncated;
+    els.listNotice.textContent = ticketResult.truncated
+      ? `Showing the first ${ticketResult.tickets.length} of ${ticketResult.total} matching tickets. Narrow the search or filters to see the rest.`
+      : '';
+    if (stats) renderStats(stats);
+    renderTickets();
+
+    if (els.ticketDialog.open && state.selectedTicket) {
+      const { ticket } = await api(`/api/tickets/${state.selectedTicket.id}`);
+      if (sequence !== state.refreshSequence) return;
+      state.selectedTicket = ticket;
+      renderTicketDetail(ticket);
+    }
+  } finally {
+    if (sequence === state.refreshSequence) els.refreshButton.disabled = false;
+  }
 }
 
 function renderStats(stats) {
@@ -433,6 +476,7 @@ async function moveTicketToStatus(ticket, status) {
     });
     state.tickets = state.tickets.map((item) => (item.id === updatedTicket.id ? updatedTicket : item));
     await refresh();
+    document.querySelector(`.board-card[data-ticket-id="${updatedTicket.id}"]`)?.focus({ preventScroll: true });
     showToast(`${updatedTicket.key} moved to ${label(status)}.`);
   } catch (error) {
     ticket.status = previousStatus;
@@ -464,15 +508,25 @@ function ticketCard(ticket) {
     </button>`;
 }
 
-async function openTicket(id) {
+async function openTicket(id, { pushHistory = true } = {}) {
   const { ticket } = await api(`/api/tickets/${id}`);
   state.selectedTicket = ticket;
   renderTicketDetail(ticket);
   if (!els.ticketDialog.open) els.ticketDialog.showModal();
-  history.replaceState(null, '', `/?ticket=${ticket.id}`);
+  const ticketUrl = `/?ticket=${ticket.id}`;
+  if (pushHistory && `${location.pathname}${location.search}` !== ticketUrl) {
+    history.pushState({ ticketId: ticket.id }, '', ticketUrl);
+    state.ticketHistoryPushed = true;
+  } else if (!pushHistory) {
+    history.replaceState({ ticketId: ticket.id }, '', ticketUrl);
+  }
 }
 
 function renderTicketDetail(ticket) {
+  const previousScrollTop = els.ticketDialog.open ? els.ticketDialog.scrollTop : 0;
+  const previousFocusId = els.ticketDetail.contains(document.activeElement)
+    ? document.activeElement.id
+    : '';
   const agent = isAgent();
   const assigneeOptions = [
     '<option value="">Unassigned bucket</option>',
@@ -503,16 +557,19 @@ function renderTicketDetail(ticket) {
           ${ticket.comments.length ? ticket.comments.map(commentHtml).join('') : '<p class="subtitle">No comments yet.</p>'}
         </div>
 
-        <form class="comment-form" id="commentForm">
-          <label>
-            <span>Add a comment</span>
-            <textarea name="body" required maxlength="5000" rows="4" placeholder="Update the requester or add working notes…"></textarea>
-          </label>
-          ${agent ? '<label class="checkbox-row"><input type="checkbox" name="internal"> Internal note — only IT agents can see this</label>' : ''}
-          <div class="dialog-actions">
-            <button class="primary-button" type="submit">Add comment</button>
-          </div>
-        </form>
+        ${ticket.status === 'closed'
+          ? '<p class="form-note">This ticket is closed. Reopen it before adding another comment.</p>'
+          : `<form class="comment-form" id="commentForm">
+              <label>
+                <span>Add a comment</span>
+                <textarea name="body" required maxlength="5000" rows="4" placeholder="Update the requester or add working notes…"></textarea>
+              </label>
+              ${!agent && ticket.status === 'resolved' ? '<p class="form-note">Adding a comment will reopen this ticket for IT.</p>' : ''}
+              ${agent ? '<label class="checkbox-row"><input type="checkbox" name="internal"> Internal note — only IT agents can see this</label>' : ''}
+              <div class="dialog-actions">
+                <button class="primary-button" type="submit">Add comment</button>
+              </div>
+            </form>`}
 
         <h3 class="section-title">Activity</h3>
         <div class="activity-list">
@@ -561,13 +618,24 @@ function renderTicketDetail(ticket) {
       </aside>
     </div>`;
 
+  if (els.ticketDialog.open) {
+    els.ticketDialog.scrollTop = previousScrollTop;
+    if (previousFocusId) document.getElementById(previousFocusId)?.focus({ preventScroll: true });
+  }
+
   document.getElementById('closeTicketButton').addEventListener('click', () => {
-    els.ticketDialog.close();
-    history.replaceState(null, '', '/');
+    if (state.ticketHistoryPushed) {
+      history.back();
+    } else {
+      els.ticketDialog.close();
+    }
   });
 
-  document.getElementById('commentForm').addEventListener('submit', async (event) => {
+  document.getElementById('commentForm')?.addEventListener('submit', async (event) => {
     event.preventDefault();
+    const textarea = event.currentTarget.elements.body;
+    textarea.setCustomValidity(textarea.value.trim() ? '' : 'Comment cannot be blank.');
+    if (!event.currentTarget.reportValidity()) return;
     const submit = event.currentTarget.querySelector('[type="submit"]');
     if (submit.disabled) return;
     submit.disabled = true;
@@ -659,7 +727,10 @@ function commentHtml(comment) {
 
 function updateViewChrome() {
   document.querySelectorAll('[data-view]').forEach((button) => {
-    button.classList.toggle('active', button.dataset.view === state.view);
+    const active = button.dataset.view === state.view;
+    button.classList.toggle('active', active);
+    if (active) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
     if (!isAgent() && ['unassigned', 'mine', 'all-open', 'board', 'all'].includes(button.dataset.view)) {
       button.hidden = true;
     } else {
@@ -701,9 +772,14 @@ function initials(name) {
 
 function formatDate(value) {
   if (!value) return '—';
+  const date = new Date(value);
   return new Intl.DateTimeFormat(undefined, {
-    day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit',
-  }).format(new Date(value));
+    day: 'numeric',
+    month: 'short',
+    ...(date.getFullYear() !== new Date().getFullYear() ? { year: 'numeric' } : {}),
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(date);
 }
 
 function escapeHtml(value) {
@@ -716,8 +792,15 @@ function escapeHtml(value) {
 }
 
 let toastTimer;
+function moveToastToBody() {
+  if (els.toast.parentElement !== document.body) document.body.appendChild(els.toast);
+}
+
 function showToast(message, isError = false) {
   clearTimeout(toastTimer);
+  const openDialog = document.querySelector('dialog[open]');
+  if (openDialog && els.toast.parentElement !== openDialog) openDialog.appendChild(els.toast);
+  if (!openDialog) moveToastToBody();
   els.toast.textContent = message;
   els.toast.classList.toggle('error', isError);
   els.toast.hidden = false;
