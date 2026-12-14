@@ -9,11 +9,18 @@ const { DatabaseSync } = require('node:sqlite');
 const ROOT = path.resolve(__dirname, '..');
 loadDotEnv(path.join(ROOT, '.env'));
 
+const isVercel = Boolean(process.env.VERCEL);
+const vercelHost = process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL;
 const config = {
   port: Number(process.env.PORT || 3000),
   host: process.env.HOST || '127.0.0.1',
-  baseUrl: (process.env.APP_BASE_URL || `http://localhost:${process.env.PORT || 3000}`).replace(/\/$/, ''),
-  databasePath: path.resolve(ROOT, process.env.DATABASE_PATH || './data/tickets.db'),
+  baseUrl: (
+    process.env.APP_BASE_URL
+    || (vercelHost ? `https://${vercelHost}` : `http://localhost:${process.env.PORT || 3000}`)
+  ).replace(/\/$/, ''),
+  databasePath: process.env.DATABASE_PATH
+    ? path.resolve(ROOT, process.env.DATABASE_PATH)
+    : (isVercel ? '/tmp/queuedesk/tickets.db' : path.resolve(ROOT, './data/tickets.db')),
   authMode: (process.env.AUTH_MODE || 'demo').toLowerCase(),
   allowedDomains: splitList(process.env.ALLOWED_EMAIL_DOMAINS),
   agentEmails: splitList(process.env.AGENT_EMAILS).map((email) => email.toLowerCase()),
@@ -171,7 +178,8 @@ async function handleApi(req, res, url) {
     const user = demoUsers.find((candidate) => candidate.email === String(body.email || '').toLowerCase())
       || agents.find((candidate) => candidate.email === String(body.email || '').toLowerCase());
     if (!user) throw httpError(400, 'Unknown demo user.');
-    res.setHeader('Set-Cookie', `queuedesk_demo_user=${encodeURIComponent(user.email)}; Path=/; HttpOnly; SameSite=Lax`);
+    const secureCookie = isVercel || req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+    res.setHeader('Set-Cookie', `queuedesk_demo_user=${encodeURIComponent(user.email)}; Path=/; HttpOnly; SameSite=Lax${secureCookie}`);
     return sendJson(res, 200, { user: publicUser(user) });
   }
 

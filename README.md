@@ -58,7 +58,13 @@ Demo mode seeds a few sample tickets and includes a user switcher in the sidebar
 
 Use the requester to create a ticket, then switch to an agent to see it in the unassigned bucket and assign it to yourself.
 
-> Demo mode has no real authentication. Run it only on your own machine. Never expose demo mode to an office network or the internet.
+> Demo mode has no real authentication. Run it only on your own machine, or as a clearly labelled personal sample-data demo. Never use demo mode for an office rollout or real ticket data.
+
+### Hosted personal demo on Vercel
+
+This repository includes `api/index.js` and `vercel.json`, so it can be imported into Vercel as a personal demo. Use the default demo settings for a quick functionality check.
+
+On Vercel, QueueDesk stores its demo SQLite database under `/tmp`. That storage is temporary: sample data can reset when the function instance is replaced, and separate instances do not share one durable database. This is suitable only for trying the interface and workflow. It is not suitable for employees, real tickets, or office data.
 
 ## Configure agents and notifications
 
