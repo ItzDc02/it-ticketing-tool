@@ -1,0 +1,36 @@
+services:
+  queuedesk:
+    build: .
+    container_name: queuedesk
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+      HOST: "0.0.0.0"
+      APP_BASE_URL: "${APP_BASE_URL:-http://localhost:3000}"
+      DATABASE_PATH: "/app/data/tickets.db"
+      # Demo mode is for localhost evaluation only.
+      # For a real team, set AUTH_MODE=proxy and put QueueDesk behind SSO.
+      AUTH_MODE: "${AUTH_MODE:-demo}"
+      ALLOWED_EMAIL_DOMAINS: "${ALLOWED_EMAIL_DOMAINS:-example.com}"
+      AGENT_EMAILS: "${AGENT_EMAILS:-agent1@example.com,agent2@example.com}"
+      ADMIN_EMAILS: "${ADMIN_EMAILS:-admin@example.com}"
+      AGENTS_JSON: "${AGENTS_JSON:-}"
+      GOOGLE_CHAT_WEBHOOK_URL: "${GOOGLE_CHAT_WEBHOOK_URL:-}"
+      GOOGLE_CHAT_MENTION: "${GOOGLE_CHAT_MENTION:-agents}"
+      EMAIL_WEBHOOK_URL: "${EMAIL_WEBHOOK_URL:-}"
+      EMAIL_WEBHOOK_TOKEN: "${EMAIL_WEBHOOK_TOKEN:-}"
+      NOTIFY_EMAILS: "${NOTIFY_EMAILS:-agent1@example.com,agent2@example.com}"
+      SMTP_HOST: "${SMTP_HOST:-}"
+      SMTP_PORT: "${SMTP_PORT:-587}"
+      SMTP_SECURE: "${SMTP_SECURE:-false}"
+      SMTP_USER: "${SMTP_USER:-}"
+      SMTP_PASS: "${SMTP_PASS:-}"
+      SMTP_FROM: "${SMTP_FROM:-IT Helpdesk <helpdesk@example.com>}"
+    ports:
+      # Localhost only by default. Put a reverse proxy in front for team access.
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - queuedesk-data:/app/data
+
+volumes:
+  queuedesk-data:

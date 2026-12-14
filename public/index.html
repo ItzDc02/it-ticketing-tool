@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>QueueDesk — IT Ticketing</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">Q</div>
+        <div>
+          <strong>QueueDesk</strong>
+          <span>IT ticketing</span>
+        </div>
+      </div>
+
+      <button class="primary-button create-button" id="openCreateButton" type="button">+ New ticket</button>
+
+      <nav class="nav" aria-label="Ticket views">
+        <button class="nav-item active" data-view="unassigned" type="button">
+          <span>Unassigned bucket</span><span class="count" id="unassignedCount">0</span>
+        </button>
+        <button class="nav-item" data-view="mine" type="button">
+          <span>Assigned to me</span><span class="count" id="mineCount">0</span>
+        </button>
+        <button class="nav-item" data-view="all-open" type="button">
+          <span>All open</span><span class="count" id="allOpenCount">0</span>
+        </button>
+        <button class="nav-item" data-view="my-requests" type="button">
+          <span>My requests</span>
+        </button>
+        <button class="nav-item" data-view="board" type="button">
+          <span>Board</span>
+        </button>
+        <button class="nav-item" data-view="all" type="button">
+          <span>All tickets</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-card">
+        <span class="eyebrow">How it works</span>
+        <p>New requests land unassigned. An IT agent picks one up, works it, and resolves it with a clear note.</p>
+      </div>
+
+      <div class="user-card">
+        <div class="avatar" id="userAvatar">?</div>
+        <div class="user-meta">
+          <strong id="userName">Loading…</strong>
+          <span id="userEmail"></span>
+          <span class="role-pill" id="userRole"></span>
+        </div>
+      </div>
+
+      <label class="demo-switcher" id="demoSwitcher" hidden>
+        <span>Demo user</span>
+        <select id="demoUserSelect"></select>
+      </label>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow" id="viewEyebrow">IT queue</p>
+          <h1 id="viewTitle">Unassigned bucket</h1>
+          <p class="subtitle" id="viewSubtitle">Tickets waiting for an IT agent to pick them up.</p>
+        </div>
+        <div class="topbar-actions">
+          <span class="notification-state" id="notificationState"></span>
+          <button class="secondary-button" id="refreshButton" type="button">Refresh</button>
+        </div>
+      </header>
+
+      <section class="stats" id="statsSection" aria-label="Queue summary">
+        <article class="stat-card"><span>Unassigned</span><strong id="statUnassigned">–</strong></article>
+        <article class="stat-card"><span>Assigned to me</span><strong id="statMine">–</strong></article>
+        <article class="stat-card"><span>All open</span><strong id="statAllOpen">–</strong></article>
+        <article class="stat-card danger"><span>Overdue</span><strong id="statOverdue">–</strong></article>
+      </section>
+
+      <section class="toolbar" aria-label="Ticket filters">
+        <label class="search-box">
+          <span aria-hidden="true">⌕</span>
+          <input id="searchInput" type="search" placeholder="Search key, title, requester, assignee…">
+        </label>
+        <select id="statusFilter" aria-label="Filter by status">
+          <option value="">Any status</option>
+        </select>
+        <select id="priorityFilter" aria-label="Filter by priority">
+          <option value="">Any priority</option>
+        </select>
+        <select id="categoryFilter" aria-label="Filter by category">
+          <option value="">Any category</option>
+        </select>
+      </section>
+
+      <section id="ticketList" class="ticket-list" aria-live="polite"></section>
+      <section id="board" class="board" hidden></section>
+      <div id="emptyState" class="empty-state" hidden>
+        <div class="empty-icon">✓</div>
+        <h2>Nothing here</h2>
+        <p>No tickets match this view and filter combination.</p>
+      </div>
+    </main>
+  </div>
+
+  <dialog id="createDialog" class="dialog">
+    <form id="createForm" method="dialog">
+      <div class="dialog-header">
+        <div>
+          <p class="eyebrow">New request</p>
+          <h2>Create an IT ticket</h2>
+        </div>
+        <button class="icon-button" data-close-dialog type="button" aria-label="Close">×</button>
+      </div>
+
+      <label>
+        <span>What do you need help with?</span>
+        <input name="title" required minlength="8" maxlength="160" placeholder="Example: VPN disconnects every few minutes">
+      </label>
+
+      <div class="form-grid">
+        <label>
+          <span>Category</span>
+          <select name="category" id="createCategory"></select>
+        </label>
+        <label>
+          <span>Priority</span>
+          <select name="priority" id="createPriority">
+            <option value="low">Low — can wait</option>
+            <option value="medium" selected>Medium — normal work affected</option>
+            <option value="high">High — major work blocked</option>
+            <option value="critical">Critical — many people or a key service down</option>
+          </select>
+        </label>
+      </div>
+
+      <label>
+        <span>Details</span>
+        <textarea name="description" required minlength="10" maxlength="5000" rows="6" placeholder="What happened? When did it start? What error do you see? What have you already tried?"></textarea>
+      </label>
+
+      <div class="form-grid">
+        <label>
+          <span>Location</span>
+          <input name="location" maxlength="120" placeholder="Office, desk, or home">
+        </label>
+        <label>
+          <span>Device / asset</span>
+          <input name="device" maxlength="160" placeholder="Laptop, printer, asset tag…">
+        </label>
+      </div>
+
+      <p class="form-note">Do not include passwords, patient data, customer secrets, or other sensitive information in a ticket.</p>
+
+      <div class="dialog-actions">
+        <button class="secondary-button" data-close-dialog type="button">Cancel</button>
+        <button class="primary-button" type="submit">Create ticket</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="ticketDialog" class="dialog ticket-dialog">
+    <div id="ticketDetail"></div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

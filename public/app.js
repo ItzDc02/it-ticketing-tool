@@ -1,0 +1,480 @@
+'use strict';
+
+const state = {
+  me: null,
+  agents: [],
+  options: { statuses: [], priorities: [], categories: [] },
+  view: 'unassigned',
+  tickets: [],
+  selectedTicket: null,
+};
+
+const viewCopy = {
+  unassigned: ['IT queue', 'Unassigned bucket', 'Tickets waiting for an IT agent to pick them up.'],
+  mine: ['My work', 'Assigned to me', 'Open tickets currently owned by you.'],
+  'all-open': ['IT queue', 'All open tickets', 'Every ticket that still needs attention.'],
+  'my-requests': ['Requests', 'My requests', 'Tickets you created and their current status.'],
+  board: ['Workflow', 'Ticket board', 'The same queue, grouped by status.'],
+  all: ['Archive', 'All tickets', 'Open, resolved, and closed tickets.'],
+};
+
+const els = Object.fromEntries([
+  'openCreateButton', 'refreshButton', 'demoSwitcher', 'demoUserSelect', 'userAvatar', 'userName',
+  'userEmail', 'userRole', 'viewEyebrow', 'viewTitle', 'viewSubtitle', 'notificationState',
+  'statsSection', 'statUnassigned', 'statMine', 'statAllOpen', 'statOverdue', 'unassignedCount',
+  'mineCount', 'allOpenCount', 'searchInput', 'statusFilter', 'priorityFilter', 'categoryFilter',
+  'ticketList', 'board', 'emptyState', 'createDialog', 'createForm', 'createCategory',
+  'ticketDialog', 'ticketDetail', 'toast',
+].map((id) => [id, document.getElementById(id)]));
+
+init().catch(showError);
+
+async function init() {
+  bindEvents();
+  await loadMe();
+  populateOptions();
+  if (!isAgent()) state.view = 'my-requests';
+  updateViewChrome();
+  await refresh();
+  const ticketId = new URLSearchParams(location.search).get('ticket');
+  if (ticketId) await openTicket(Number(ticketId));
+}
+
+function bindEvents() {
+  document.querySelectorAll('[data-view]').forEach((button) => {
+    button.addEventListener('click', async () => {
+      state.view = button.dataset.view;
+      updateViewChrome();
+      await refresh();
+    });
+  });
+
+  els.openCreateButton.addEventListener('click', () => els.createDialog.showModal());
+  els.refreshButton.addEventListener('click', () => refresh().catch(showError));
+
+  document.querySelectorAll('[data-close-dialog]').forEach((button) => {
+    button.addEventListener('click', () => button.closest('dialog').close());
+  });
+
+  els.createForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const submit = els.createForm.querySelector('[type="submit"]');
+    submit.disabled = true;
+    try {
+      const payload = Object.fromEntries(new FormData(els.createForm).entries());
+      const { ticket } = await api('/api/tickets', { method: 'POST', body: payload });
+      els.createForm.reset();
+      els.createDialog.close();
+      state.view = isAgent() ? 'unassigned' : 'my-requests';
+      updateViewChrome();
+      await refresh();
+      showToast(`${ticket.key} created and placed in the unassigned bucket.`);
+      await openTicket(ticket.id);
+    } catch (error) {
+      showError(error);
+    } finally {
+      submit.disabled = false;
+    }
+  });
+
+  let searchTimer;
+  els.searchInput.addEventListener('input', () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => refresh().catch(showError), 250);
+  });
+  [els.statusFilter, els.priorityFilter, els.categoryFilter].forEach((select) => {
+    select.addEventListener('change', () => refresh().catch(showError));
+  });
+
+  els.demoUserSelect.addEventListener('change', async () => {
+    try {
+      await api('/api/session', { method: 'POST', body: { email: els.demoUserSelect.value } });
+      await loadMe();
+      populateOptions();
+      state.view = isAgent() ? 'unassigned' : 'my-requests';
+      updateViewChrome();
+      await refresh();
+      showToast(`Now viewing as ${state.me.name}.`);
+    } catch (error) {
+      showError(error);
+    }
+  });
+}
+
+async function loadMe() {
+  const data = await api('/api/me');
+  state.me = data.user;
+  state.agents = data.agents;
+  state.options = data.options;
+
+  els.userAvatar.textContent = initials(state.me.name);
+  els.userName.textContent = state.me.name;
+  els.userEmail.textContent = state.me.email;
+  els.userRole.textContent = state.me.role;
+  els.statsSection.hidden = !isAgent();
+
+  const channels = [];
+  if (data.notifications.googleChatConfigured) channels.push('Google Chat');
+  if (data.notifications.emailConfigured) channels.push('email');
+  els.notificationState.textContent = channels.length
+    ? `Pings: ${channels.join(' + ')}`
+    : 'Pings not configured';
+
+  if (data.authMode === 'demo') {
+    els.demoSwitcher.hidden = false;
+    els.demoUserSelect.innerHTML = data.demoUsers.map((user) => (
+      `<option value="${escapeHtml(user.email)}" ${user.email === state.me.email ? 'selected' : ''}>${escapeHtml(user.name)} (${escapeHtml(user.role)})</option>`
+    )).join('');
+  } else {
+    els.demoSwitcher.hidden = true;
+  }
+}
+
+function populateOptions() {
+  fillSelect(els.statusFilter, state.options.statuses, 'Any status');
+  fillSelect(els.priorityFilter, state.options.priorities, 'Any priority');
+  fillSelect(els.categoryFilter, state.options.categories, 'Any category');
+  els.createCategory.innerHTML = state.options.categories.map((category) => (
+    `<option value="${category}">${label(category)}</option>`
+  )).join('');
+}
+
+function fillSelect(select, values, firstLabel) {
+  const current = select.value;
+  select.innerHTML = `<option value="">${firstLabel}</option>` + values.map((value) => (
+    `<option value="${value}">${label(value)}</option>`
+  )).join('');
+  select.value = current;
+}
+
+async function refresh() {
+  const params = new URLSearchParams({ view: state.view === 'board' ? 'all-open' : state.view });
+  if (els.statusFilter.value) params.set('status', els.statusFilter.value);
+  if (els.priorityFilter.value) params.set('priority', els.priorityFilter.value);
+  if (els.categoryFilter.value) params.set('category', els.categoryFilter.value);
+  if (els.searchInput.value.trim()) params.set('q', els.searchInput.value.trim());
+
+  const requests = [api(`/api/tickets?${params}`)];
+  if (isAgent()) requests.push(api('/api/stats'));
+  const [{ tickets }, stats] = await Promise.all(requests);
+  state.tickets = tickets;
+  if (stats) renderStats(stats);
+  renderTickets();
+}
+
+function renderStats(stats) {
+  els.statUnassigned.textContent = stats.unassigned;
+  els.statMine.textContent = stats.mine;
+  els.statAllOpen.textContent = stats.allOpen;
+  els.statOverdue.textContent = stats.overdue;
+  els.unassignedCount.textContent = stats.unassigned;
+  els.mineCount.textContent = stats.mine;
+  els.allOpenCount.textContent = stats.allOpen;
+}
+
+function renderTickets() {
+  const boardMode = state.view === 'board';
+  els.ticketList.hidden = boardMode;
+  els.board.hidden = !boardMode;
+  els.emptyState.hidden = state.tickets.length > 0;
+
+  if (boardMode) {
+    els.board.innerHTML = state.options.statuses.map((status) => {
+      const tickets = state.tickets.filter((ticket) => ticket.status === status);
+      return `
+        <section class="board-column">
+          <h2><span>${label(status)}</span><span>${tickets.length}</span></h2>
+          ${tickets.map((ticket) => `
+            <button class="board-card" type="button" data-ticket-id="${ticket.id}">
+              <span class="ticket-key">${ticket.key}</span>
+              <strong>${escapeHtml(ticket.title)}</strong>
+              <span>${label(ticket.priority)} · ${escapeHtml(ticket.assigneeName || 'Unassigned')}</span>
+            </button>
+          `).join('')}
+        </section>`;
+    }).join('');
+  } else {
+    els.ticketList.innerHTML = state.tickets.map(ticketCard).join('');
+  }
+
+  document.querySelectorAll('[data-ticket-id]').forEach((card) => {
+    card.addEventListener('click', () => openTicket(Number(card.dataset.ticketId)).catch(showError));
+  });
+}
+
+function ticketCard(ticket) {
+  return `
+    <button class="ticket-card" type="button" data-ticket-id="${ticket.id}">
+      <span>
+        <span class="ticket-meta">
+          <span class="ticket-key">${ticket.key}</span>
+          <span class="pill ${ticket.priority}">${label(ticket.priority)}</span>
+          <span class="pill status">${label(ticket.status)}</span>
+          <span class="pill">${label(ticket.category)}</span>
+          ${ticket.overdue ? '<span class="pill overdue">Overdue</span>' : ''}
+        </span>
+        <h2>${escapeHtml(ticket.title)}</h2>
+        <p>${escapeHtml(ticket.description)}</p>
+      </span>
+      <span class="ticket-side">
+        <span class="assignee ${ticket.assigneeEmail ? '' : 'unassigned'}">${escapeHtml(ticket.assigneeName || 'Unassigned')}</span>
+        <span>Requester: ${escapeHtml(ticket.requesterName)}</span>
+        <span>Created ${formatDate(ticket.createdAt)}</span>
+        <span>Due ${formatDate(ticket.dueAt)}</span>
+      </span>
+    </button>`;
+}
+
+async function openTicket(id) {
+  const { ticket } = await api(`/api/tickets/${id}`);
+  state.selectedTicket = ticket;
+  renderTicketDetail(ticket);
+  if (!els.ticketDialog.open) els.ticketDialog.showModal();
+  history.replaceState(null, '', `/?ticket=${ticket.id}`);
+}
+
+function renderTicketDetail(ticket) {
+  const agent = isAgent();
+  const assigneeOptions = [
+    '<option value="">Unassigned bucket</option>',
+    ...state.agents.map((agentUser) => `<option value="${escapeHtml(agentUser.email)}" ${agentUser.email === ticket.assigneeEmail ? 'selected' : ''}>${escapeHtml(agentUser.name)}</option>`),
+  ].join('');
+
+  els.ticketDetail.innerHTML = `
+    <div class="dialog-header">
+      <div>
+        <p class="eyebrow">${ticket.key} · ${label(ticket.category)}</p>
+        <h2>${escapeHtml(ticket.title)}</h2>
+      </div>
+      <button class="icon-button" id="closeTicketButton" type="button" aria-label="Close">×</button>
+    </div>
+
+    <div class="detail-grid">
+      <div>
+        <div class="ticket-meta">
+          <span class="pill ${ticket.priority}">${label(ticket.priority)} priority</span>
+          <span class="pill status">${label(ticket.status)}</span>
+          ${ticket.overdue ? '<span class="pill overdue">Overdue</span>' : ''}
+        </div>
+        <p class="detail-description">${escapeHtml(ticket.description)}</p>
+        ${ticket.resolution ? `<div class="resolution-box"><strong>Resolution</strong>${escapeHtml(ticket.resolution)}</div>` : ''}
+
+        <h3 class="section-title">Comments</h3>
+        <div>
+          ${ticket.comments.length ? ticket.comments.map(commentHtml).join('') : '<p class="subtitle">No comments yet.</p>'}
+        </div>
+
+        <form class="comment-form" id="commentForm">
+          <label>
+            <span>Add a comment</span>
+            <textarea name="body" required maxlength="5000" rows="4" placeholder="Update the requester or add working notes…"></textarea>
+          </label>
+          ${agent ? '<label class="checkbox-row"><input type="checkbox" name="internal"> Internal note — only IT agents can see this</label>' : ''}
+          <div class="dialog-actions">
+            <button class="primary-button" type="submit">Add comment</button>
+          </div>
+        </form>
+
+        <h3 class="section-title">Activity</h3>
+        <div class="activity-list">
+          ${ticket.activity.map((entry) => `
+            <div><span>${escapeHtml(entry.details || entry.action)} <strong>${escapeHtml(entry.actorName)}</strong></span><span>${formatDate(entry.createdAt)}</span></div>
+          `).join('')}
+        </div>
+      </div>
+
+      <aside class="detail-panel">
+        ${agent && ticket.assigneeEmail !== state.me.email ? '<button class="primary-button" id="assignToMeButton" type="button">Assign to me</button>' : ''}
+        ${agent ? `
+          <label>Assignee
+            <select id="assigneeSelect">${assigneeOptions}</select>
+          </label>
+          <label>Status
+            <select id="statusSelect">
+              ${state.options.statuses.map((status) => `<option value="${status}" ${status === ticket.status ? 'selected' : ''}>${label(status)}</option>`).join('')}
+            </select>
+          </label>
+          <label>Priority
+            <select id="prioritySelect">
+              ${state.options.priorities.map((priority) => `<option value="${priority}" ${priority === ticket.priority ? 'selected' : ''}>${label(priority)}</option>`).join('')}
+            </select>
+          </label>
+          <label>Category
+            <select id="categorySelect">
+              ${state.options.categories.map((category) => `<option value="${category}" ${category === ticket.category ? 'selected' : ''}>${label(category)}</option>`).join('')}
+            </select>
+          </label>
+        ` : `
+          <dl class="detail-facts">
+            <div><dt>Status</dt><dd>${label(ticket.status)}</dd></div>
+            <div><dt>Assignee</dt><dd>${escapeHtml(ticket.assigneeName || 'Waiting in the unassigned bucket')}</dd></div>
+          </dl>
+          ${ticket.status === 'resolved' ? '<button class="primary-button" id="closeResolvedButton" type="button">Confirm resolved and close</button><button class="secondary-button" id="reopenButton" type="button">Still broken — reopen</button>' : ''}
+          ${ticket.status === 'closed' ? '<button class="secondary-button" id="reopenButton" type="button">Reopen ticket</button>' : ''}
+        `}
+        <dl class="detail-facts">
+          <div><dt>Requester</dt><dd>${escapeHtml(ticket.requesterName)}<br>${escapeHtml(ticket.requesterEmail)}</dd></div>
+          <div><dt>Created</dt><dd>${formatDate(ticket.createdAt)}</dd></div>
+          <div><dt>Target due</dt><dd>${formatDate(ticket.dueAt)}</dd></div>
+          <div><dt>Location</dt><dd>${escapeHtml(ticket.location || 'Not provided')}</dd></div>
+          <div><dt>Device / asset</dt><dd>${escapeHtml(ticket.device || 'Not provided')}</dd></div>
+        </dl>
+      </aside>
+    </div>`;
+
+  document.getElementById('closeTicketButton').addEventListener('click', () => {
+    els.ticketDialog.close();
+    history.replaceState(null, '', '/');
+  });
+
+  document.getElementById('commentForm').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    try {
+      const { ticket: updated } = await api(`/api/tickets/${ticket.id}/comments`, {
+        method: 'POST',
+        body: { body: form.get('body'), internal: form.get('internal') === 'on' },
+      });
+      state.selectedTicket = updated;
+      renderTicketDetail(updated);
+      await refresh();
+      showToast('Comment added.');
+    } catch (error) {
+      showError(error);
+    }
+  });
+
+  if (agent) {
+    document.getElementById('assignToMeButton')?.addEventListener('click', async () => {
+      await mutateTicket(`/api/tickets/${ticket.id}/assign-to-me`, { method: 'POST', body: {} }, `${ticket.key} is now assigned to you.`);
+    });
+    document.getElementById('assigneeSelect').addEventListener('change', async (event) => {
+      await mutateTicket(`/api/tickets/${ticket.id}`, {
+        method: 'PATCH', body: { assigneeEmail: event.target.value || null },
+      }, event.target.value ? 'Assignee updated.' : 'Ticket returned to the unassigned bucket.');
+    });
+    document.getElementById('statusSelect').addEventListener('change', async (event) => {
+      const status = event.target.value;
+      let resolution;
+      if (status === 'resolved') {
+        resolution = window.prompt('What fixed the issue? This resolution note will be visible to the requester.', ticket.resolution || '');
+        if (!resolution) {
+          event.target.value = ticket.status;
+          return;
+        }
+      }
+      await mutateTicket(`/api/tickets/${ticket.id}`, {
+        method: 'PATCH', body: { status, resolution },
+      }, `Status changed to ${label(status)}.`);
+    });
+    document.getElementById('prioritySelect').addEventListener('change', async (event) => {
+      await mutateTicket(`/api/tickets/${ticket.id}`, {
+        method: 'PATCH', body: { priority: event.target.value },
+      }, 'Priority updated.');
+    });
+    document.getElementById('categorySelect').addEventListener('change', async (event) => {
+      await mutateTicket(`/api/tickets/${ticket.id}`, {
+        method: 'PATCH', body: { category: event.target.value },
+      }, 'Category updated.');
+    });
+  } else {
+    document.getElementById('closeResolvedButton')?.addEventListener('click', async () => {
+      await mutateTicket(`/api/tickets/${ticket.id}`, { method: 'PATCH', body: { status: 'closed' } }, 'Ticket closed. Thanks for confirming.');
+    });
+    document.getElementById('reopenButton')?.addEventListener('click', async () => {
+      await mutateTicket(`/api/tickets/${ticket.id}`, { method: 'PATCH', body: { status: 'in_progress' } }, 'Ticket reopened.');
+    });
+  }
+}
+
+async function mutateTicket(path, options, message) {
+  try {
+    const { ticket } = await api(path, options);
+    state.selectedTicket = ticket;
+    renderTicketDetail(ticket);
+    await refresh();
+    showToast(message);
+  } catch (error) {
+    showError(error);
+    if (state.selectedTicket) renderTicketDetail(state.selectedTicket);
+  }
+}
+
+function commentHtml(comment) {
+  return `
+    <article class="comment ${comment.internal ? 'internal' : ''}">
+      <header>
+        <strong>${escapeHtml(comment.authorName)}${comment.internal ? ' · Internal note' : ''}</strong>
+        <span>${formatDate(comment.createdAt)}</span>
+      </header>
+      <p>${escapeHtml(comment.body)}</p>
+    </article>`;
+}
+
+function updateViewChrome() {
+  document.querySelectorAll('[data-view]').forEach((button) => {
+    button.classList.toggle('active', button.dataset.view === state.view);
+    if (!isAgent() && ['unassigned', 'mine', 'all-open', 'board', 'all'].includes(button.dataset.view)) {
+      button.hidden = true;
+    } else {
+      button.hidden = false;
+    }
+  });
+  const [eyebrow, title, subtitle] = viewCopy[state.view];
+  els.viewEyebrow.textContent = eyebrow;
+  els.viewTitle.textContent = title;
+  els.viewSubtitle.textContent = subtitle;
+}
+
+async function api(path, options = {}) {
+  const response = await fetch(path, {
+    method: options.method || 'GET',
+    headers: options.body ? { 'Content-Type': 'application/json' } : undefined,
+    body: options.body ? JSON.stringify(options.body) : undefined,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error || `Request failed with HTTP ${response.status}`);
+  return data;
+}
+
+function isAgent() {
+  return state.me && ['agent', 'admin'].includes(state.me.role);
+}
+
+function label(value) {
+  return String(value || '').replaceAll('_', ' ').replace(/\b\w/g, (letter) => letter.toUpperCase());
+}
+
+function initials(name) {
+  return String(name || '?').split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase();
+}
+
+function formatDate(value) {
+  if (!value) return '—';
+  return new Intl.DateTimeFormat(undefined, {
+    day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit',
+  }).format(new Date(value));
+}
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#039;');
+}
+
+let toastTimer;
+function showToast(message, isError = false) {
+  clearTimeout(toastTimer);
+  els.toast.textContent = message;
+  els.toast.classList.toggle('error', isError);
+  els.toast.hidden = false;
+  toastTimer = setTimeout(() => { els.toast.hidden = true; }, 4500);
+}
+
+function showError(error) {
+  console.error(error);
+  showToast(error.message || 'Something went wrong.', true);
+}
