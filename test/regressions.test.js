@@ -109,6 +109,20 @@ test('regression fixes for validation, search, workflow, and static files', asyn
   assert.equal(created.status, 201, created.text);
   const ticketId = created.data.ticket.id;
 
+  const shortResolution = await request(`/api/tickets/${ticketId}`, {
+    method: 'PATCH',
+    cookie: agent,
+    body: { status: 'resolved', resolution: 'bad' },
+  });
+  assert.equal(shortResolution.status, 400, 'resolution under 5 characters must be rejected');
+
+  const longResolution = await request(`/api/tickets/${ticketId}`, {
+    method: 'PATCH',
+    cookie: agent,
+    body: { status: 'resolved', resolution: 'x'.repeat(2001) },
+  });
+  assert.equal(longResolution.status, 400, 'resolution over 2000 characters must be rejected');
+
   const resolved = await request(`/api/tickets/${ticketId}`, {
     method: 'PATCH',
     cookie: agent,
@@ -190,6 +204,23 @@ test('regression fixes for validation, search, workflow, and static files', asyn
     },
   });
   assert.equal(publicOrigin.status, 201, publicOrigin.text);
+
+  // Client-side regression guards for fixes that need a browser to exercise
+  // fully; these pin the served markup/CSS/JS the fixes depend on.
+  const index = await request('/');
+  assert.match(index.text, /id="openCreateButton"[^>]*\bdisabled\b/, 'create button starts disabled until options load');
+  assert.ok(
+    index.text.indexOf('id="emptyState"') < index.text.indexOf('id="board"'),
+    'empty state sits above the board so an empty board search is visible',
+  );
+
+  const styles = await request('/styles.css');
+  assert.match(styles.text, /\.board-card \{[^}]*touch-action: pan-x pan-y/, 'board cards must let swipes scroll');
+  assert.match(styles.text, /max-height: calc\(100dvh - 36px\)/, 'dialogs need the dvh max-height fallback');
+
+  const appJs = await request('/app.js');
+  assert.match(appJs.text, /5–2000 characters/, 'resolution prompt must hint the server length limits');
+  assert.match(appJs.text, /Previous resolution/, 'reopened tickets must label the old resolution as previous');
 });
 
 async function waitForHealth(port) {

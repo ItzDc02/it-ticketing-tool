@@ -10,6 +10,7 @@ const state = {
   suppressTicketClickUntil: 0,
   refreshSequence: 0,
   ticketHistoryPushed: false,
+  commentDraft: null,
 };
 
 const STATUS_TRANSITIONS = {
@@ -45,6 +46,7 @@ async function init() {
   bindEvents();
   await loadMe();
   populateOptions();
+  els.openCreateButton.disabled = false;
   if (!isAgent()) state.view = 'my-requests';
   updateViewChrome();
   await refresh();
@@ -75,6 +77,9 @@ function bindEvents() {
     refresh().catch(showError);
   });
   els.createDialog.addEventListener('close', () => els.createForm.reset());
+  [els.createForm.elements.title, els.createForm.elements.description].forEach((input) => {
+    input.addEventListener('input', () => input.setCustomValidity(''));
+  });
 
   document.querySelectorAll('[data-close-dialog]').forEach((button) => {
     button.addEventListener('click', () => button.closest('dialog').close());
@@ -122,6 +127,7 @@ function bindEvents() {
       await api('/api/session', { method: 'POST', body: { email: els.demoUserSelect.value } });
       if (els.ticketDialog.open) els.ticketDialog.close();
       state.selectedTicket = null;
+      state.commentDraft = null;
       state.ticketHistoryPushed = false;
       history.replaceState(null, '', '/');
       clearFilters();
@@ -139,10 +145,20 @@ function bindEvents() {
 
   els.ticketDialog.addEventListener('close', () => {
     moveToastToBody();
-    if (new URLSearchParams(location.search).has('ticket')) {
+    state.commentDraft = null;
+    // Esc and other native closes land here without going through the ×
+    // handler. If opening pushed a history entry, step back over it (like ×)
+    // instead of replaceState-ing it to '/', which would leave [/ , /] and
+    // swallow the user's next Back press. Popstate-initiated closes arrive
+    // with the flag already cleared and no ticket param, so they skip both
+    // branches; direct-link opens never set the flag and just replace.
+    const historyPushed = state.ticketHistoryPushed;
+    state.ticketHistoryPushed = false;
+    if (historyPushed) {
+      history.back();
+    } else if (new URLSearchParams(location.search).has('ticket')) {
       history.replaceState(null, '', '/');
     }
-    state.ticketHistoryPushed = false;
   });
   els.createDialog.addEventListener('close', moveToastToBody);
 
@@ -150,7 +166,14 @@ function bindEvents() {
     const ticketId = new URLSearchParams(location.search).get('ticket');
     state.ticketHistoryPushed = false;
     if (ticketId) {
-      await openTicket(Number(ticketId), { pushHistory: false }).catch(showError);
+      try {
+        await openTicket(Number(ticketId), { pushHistory: false });
+        // We arrived on the pushed ticket entry (e.g. Forward after ×), so
+        // closing should step back over it just like a fresh open.
+        state.ticketHistoryPushed = true;
+      } catch (error) {
+        showError(error);
+      }
     } else if (els.ticketDialog.open) {
       els.ticketDialog.close();
     }
@@ -194,6 +217,19 @@ function populateOptions() {
   els.createCategory.innerHTML = state.options.categories.map((category) => (
     `<option value="${category}">${label(category)}</option>`
   )).join('');
+  updateStatusFilterOptions();
+}
+
+// Open-only views can never contain resolved/closed tickets, so offering
+// those statuses there only produces an impossible empty result.
+function updateStatusFilterOptions() {
+  const openOnly = ['unassigned', 'mine', 'all-open'].includes(state.view);
+  [...els.statusFilter.options].forEach((option) => {
+    if (['resolved', 'closed'].includes(option.value)) option.disabled = openOnly;
+  });
+  if (openOnly && ['resolved', 'closed'].includes(els.statusFilter.value)) {
+    els.statusFilter.value = '';
+  }
 }
 
 function fillSelect(select, values, firstLabel) {
@@ -258,7 +294,7 @@ function renderTickets() {
   const boardMode = state.view === 'board';
   els.ticketList.hidden = boardMode;
   els.board.hidden = !boardMode;
-  els.emptyState.hidden = boardMode || state.tickets.length > 0;
+  els.emptyState.hidden = state.tickets.length > 0;
 
   if (boardMode) {
     els.board.innerHTML = state.options.statuses.map((status) => {
@@ -375,6 +411,13 @@ document.addEventListener('pointercancel', (event) => {
   boardDragCandidate = null;
 });
 
+// Cards allow pan-x/pan-y so a swipe scrolls the board; once a long-press
+// drag is active, stop the browser from taking the gesture over as a scroll
+// (which would fire pointercancel and kill the drag).
+document.addEventListener('touchmove', (event) => {
+  if (boardDragCandidate?.active) event.preventDefault();
+}, { passive: false });
+
 window.addEventListener('blur', () => {
   if (!boardDragCandidate) return;
   cleanupBoardDrag();
@@ -458,11 +501,27 @@ function cleanupBoardDrag() {
   });
 }
 
+// The server requires a resolution note of 5-2000 characters (after
+// trimming). Hint that up front and re-prompt with the entered text intact
+// on an invalid length instead of losing it; Cancel returns null.
+function promptResolution(initialValue = '') {
+  let value = initialValue;
+  let message = 'Resolution note for the requester (5–2000 characters):';
+  while (true) {
+    const entered = window.prompt(message, value);
+    if (entered === null) return null;
+    value = entered;
+    const trimmed = entered.trim();
+    if (trimmed.length >= 5 && trimmed.length <= 2000) return trimmed;
+    message = 'Resolution note must be 5–2000 characters. Please edit it:';
+  }
+}
+
 async function moveTicketToStatus(ticket, status) {
   let resolution;
   if (status === 'resolved') {
-    resolution = window.prompt('Resolution note for the requester:')?.trim();
-    if (!resolution) return;
+    resolution = promptResolution();
+    if (resolution === null) return;
   }
 
   const previousStatus = ticket.status;
@@ -510,6 +569,9 @@ function ticketCard(ticket) {
 
 async function openTicket(id, { pushHistory = true } = {}) {
   const { ticket } = await api(`/api/tickets/${id}`);
+  if (state.commentDraft && state.commentDraft.ticketId !== ticket.id) {
+    state.commentDraft = null;
+  }
   state.selectedTicket = ticket;
   renderTicketDetail(ticket);
   if (!els.ticketDialog.open) els.ticketDialog.showModal();
@@ -528,6 +590,7 @@ function renderTicketDetail(ticket) {
     ? document.activeElement.id
     : '';
   const agent = isAgent();
+  const commentDraft = state.commentDraft?.ticketId === ticket.id ? state.commentDraft : null;
   const assigneeOptions = [
     '<option value="">Unassigned bucket</option>',
     ...state.agents.map((agentUser) => `<option value="${escapeHtml(agentUser.email)}" ${agentUser.email === ticket.assigneeEmail ? 'selected' : ''}>${escapeHtml(agentUser.name)}</option>`),
@@ -550,7 +613,7 @@ function renderTicketDetail(ticket) {
           ${ticket.overdue ? '<span class="pill overdue">Overdue</span>' : ''}
         </div>
         <p class="detail-description">${escapeHtml(ticket.description)}</p>
-        ${ticket.resolution ? `<div class="resolution-box"><strong>Resolution</strong>${escapeHtml(ticket.resolution)}</div>` : ''}
+        ${ticket.resolution ? `<div class="resolution-box"><strong>${['resolved', 'closed'].includes(ticket.status) ? 'Resolution' : 'Previous resolution'}</strong>${escapeHtml(ticket.resolution)}</div>` : ''}
 
         <h3 class="section-title">Comments</h3>
         <div>
@@ -562,10 +625,10 @@ function renderTicketDetail(ticket) {
           : `<form class="comment-form" id="commentForm">
               <label>
                 <span>Add a comment</span>
-                <textarea name="body" required maxlength="5000" rows="4" placeholder="Update the requester or add working notes…"></textarea>
+                <textarea name="body" required maxlength="5000" rows="4" placeholder="Update the requester or add working notes…">${commentDraft ? escapeHtml(commentDraft.body) : ''}</textarea>
               </label>
               ${!agent && ticket.status === 'resolved' ? '<p class="form-note">Adding a comment will reopen this ticket for IT.</p>' : ''}
-              ${agent ? '<label class="checkbox-row"><input type="checkbox" name="internal"> Internal note — only IT agents can see this</label>' : ''}
+              ${agent ? `<label class="checkbox-row"><input type="checkbox" name="internal" ${commentDraft?.internal ? 'checked' : ''}> Internal note — only IT agents can see this</label>` : ''}
               <div class="dialog-actions">
                 <button class="primary-button" type="submit">Add comment</button>
               </div>
@@ -625,10 +688,22 @@ function renderTicketDetail(ticket) {
 
   document.getElementById('closeTicketButton').addEventListener('click', () => {
     if (state.ticketHistoryPushed) {
+      // Clear first so the close handler (or a stray Esc before popstate
+      // lands) doesn't step back a second time.
+      state.ticketHistoryPushed = false;
       history.back();
     } else {
       els.ticketDialog.close();
     }
+  });
+
+  document.getElementById('commentForm')?.addEventListener('input', (event) => {
+    event.currentTarget.elements.body.setCustomValidity('');
+    state.commentDraft = {
+      ticketId: ticket.id,
+      body: event.currentTarget.elements.body.value,
+      internal: event.currentTarget.elements.internal?.checked || false,
+    };
   });
 
   document.getElementById('commentForm')?.addEventListener('submit', async (event) => {
@@ -645,6 +720,7 @@ function renderTicketDetail(ticket) {
         method: 'POST',
         body: { body: form.get('body'), internal: form.get('internal') === 'on' },
       });
+      state.commentDraft = null;
       state.selectedTicket = updated;
       renderTicketDetail(updated);
       await refresh();
@@ -669,8 +745,8 @@ function renderTicketDetail(ticket) {
       const status = event.target.value;
       let resolution;
       if (status === 'resolved') {
-        resolution = window.prompt('What fixed the issue? This resolution note will be visible to the requester.', ticket.resolution || '')?.trim();
-        if (!resolution) {
+        resolution = promptResolution(ticket.resolution || '');
+        if (resolution === null) {
           event.target.value = ticket.status;
           return;
         }
@@ -737,6 +813,7 @@ function updateViewChrome() {
       button.hidden = false;
     }
   });
+  updateStatusFilterOptions();
   const [eyebrow, title, subtitle] = viewCopy[state.view];
   els.viewEyebrow.textContent = eyebrow;
   els.viewTitle.textContent = title;
